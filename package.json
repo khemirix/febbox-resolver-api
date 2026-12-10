@@ -1,0 +1,20 @@
+{
+  "name": "febbox-resolver-api",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test test/unit.test.js",
+    "test:live": "node scripts/live-flow.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^5.1.0",
+    "jsdom": "^26.0.0"
+  }
+}

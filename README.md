@@ -1,0 +1,60 @@
+# FebBox Resolver API
+
+A simplified replacement for the KTV Showbox backend. It finds the first FebBox
+share result through the existing 4get Startpage service, then reuses the
+existing FebBox file-list and quality-link logic.
+
+## How it works
+
+1. `GET /api/search` builds `site:febbox.com/share/ "TITLE" "YEAR"`.
+2. It asks `SEARCH_SERVICE_URL` (`/api/v1/web?s=...&scraper=startpage`).
+3. It inspects **only `web[0]`**. There is no fallback to later results.
+4. It accepts only an exact `febbox.com` or `www.febbox.com` `/share/<key>` URL.
+5. It returns the share key as both `id` and `mid`; no token system is used.
+6. `/api/febbox/id` validates the share key and returns it as `febBoxId`.
+7. `/api/febbox/files` and `/api/febbox/links` reuse the existing FebBox UI API
+   logic, including the bundled session cookie and JSDOM link parsing.
+
+## Endpoints
+
+| Endpoint | Response |
+| --- | --- |
+| `GET /api/health` | `{ "ok": true, "febboxAuthConfigured": true }` |
+| `GET /api/search?type=movie\|tv&title=TITLE&year=YEAR` | `{ "list": [{ "id", "mid", "title", "year", "box_type" }] }` |
+| `GET /api/febbox/id?id=SHARE_KEY&type=1\|2` | `{ "febBoxId": "SHARE_KEY" }` |
+| `GET /api/febbox/files?shareKey=SHARE_KEY&parent_id=0` | FebBox file array |
+| `GET /api/febbox/links?shareKey=SHARE_KEY&fid=FILE_ID` | Array of `{url, quality, name, size, speed}` |
+| `GET /api/subtitles/search?imdb=tt...&type=movie\|tv&season=&episode=` | `{ "subtitle": ... }` |
+| `GET /api/subtitles/file?url=...` | WebVTT text |
+
+Errors use `{ "error": "..." }` with a non-2xx status.
+
+## Configuration
+
+Only three environment variables are supported:
+
+| Variable | Default |
+| --- | --- |
+| `PORT` | `3000` |
+| `SEARCH_SERVICE_URL` | `https://febbox-search-searxng.onrender.com` |
+| `SEARCH_TIMEOUT_MS` | `18000` (clamped to 1000-60000) |
+
+The FebBox session is bundled in `src/FebBoxApi.js` as before. It is never
+logged or returned by the API.
+
+## Run
+
+```bash
+npm install
+npm start
+```
+
+## Tests
+
+```bash
+npm test        # offline unit and endpoint-shape tests
+npm run test:live  # real 4get search -> shareKey -> files -> links
+```
+
+The live test prints only the share key, counts, and quality labels. It does not
+print signed media URLs or the FebBox cookie.
