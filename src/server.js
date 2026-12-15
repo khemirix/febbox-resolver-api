@@ -1,5 +1,6 @@
 import express from 'express';
 import cors from 'cors';
+import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import FebboxAPI, { FEBBOX_AUTH_CONFIGURED } from './FebBoxApi.js';
@@ -34,6 +35,64 @@ function readSearchTimeout() {
 }
 
 app.use(cors());
+
+function nowIso() {
+  return new Date().toISOString();
+}
+
+function newRequestId() {
+  try {
+    return randomUUID();
+  } catch {
+    return `req_${Date.now()}_${Math.random().toString(16).slice(2, 10)}`;
+  }
+}
+
+function logEvent(level, event, fields = {}) {
+  const payload = { ts: nowIso(), level, event, ...fields };
+  const line = JSON.stringify(payload);
+  if (level === 'error') console.error(line);
+  else if (level === 'warn') console.warn(line);
+  else console.log(line);
+}
+
+function safeErrorMessage(error) {
+  if (!error) return 'error';
+  const message = error && error.message ? String(error.message) : String(error);
+  return message.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 500) || 'error';
+}
+
+// Structured request logging for every completed HTTP request (Render logs only).
+// Registered before routes/OPTIONS handling so all requests are captured.
+app.use((req, res, next) => {
+  const startedAt = process.hrtime.bigint();
+  req.requestId = newRequestId();
+  let logged = false;
+
+  const logCompletion = (eventName) => {
+    if (logged) return;
+    logged = true;
+    const durationMs = Number(process.hrtime.bigint() - startedAt) / 1e6;
+    const status = res.statusCode || 0;
+    const level = status >= 500 ? 'error' : status >= 400 ? 'warn' : 'info';
+    // Log only safe request metadata (no query params, headers, cookies, auth, or body).
+    const rawPath = (typeof req.path === 'string' && req.path) ? req.path : (typeof req.url === 'string' ? req.url.split('?')[0] : '');
+    logEvent(level, eventName, {
+      requestId: req.requestId,
+      method: req.method,
+      path: rawPath || '/',
+      status,
+      durationMs: Math.round(durationMs * 1000) / 1000
+    });
+  };
+
+  res.on('finish', () => logCompletion('http_request'));
+  res.on('close', () => {
+    if (!res.writableFinished) logCompletion('http_request_aborted');
+  });
+
+  next();
+});
 
 app.use((req, res, next) => {
   res.header('Access-Control-Allow-Origin', '*');
@@ -78,18 +137,53 @@ app.get('/api/search', async (req, res) => {
     return Math.max(0, deadlineMs - Date.now());
   }
 
+  // Server-side diagnostics only (never returned to clients).
+  const diag = {
+    requestId: req.requestId,
+    source: 'none',
+    supabaseAttempted: false,
+    supabaseConfigured: isSupabaseConfigured(),
+    supabaseStatus: null,
+    supabaseErrorCode: null,
+    supabaseErrorMessage: null,
+    supabaseCandidateCount: 0,
+    supabaseSelected: false,
+    fourgetAttempted: false,
+    fourgetFallbackUsed: false,
+    fourgetCandidateCount: 0,
+    fourgetStatus: null,
+    fourgetErrorMessage: null,
+    fourgetSelected: false,
+    resultCount: 0
+  };
+
+  const logSearchResult = (extra = {}) => {
+    logEvent('info', 'search_result', {
+      ...diag,
+      ...extra,
+      durationMs: Date.now() - startedAt
+    });
+  };
+
   try {
     // 1) Supabase first (confident DB matches). Fail open to 4get on any error.
-    if (isSupabaseConfigured()) {
+    if (diag.supabaseConfigured) {
+      diag.supabaseAttempted = true;
       try {
         const db = await searchSupabaseShares({ title, year, mediaType: media.type });
         const dbKeys = Array.isArray(db.keys) ? db.keys : [];
+        diag.supabaseCandidateCount = dbKeys.length;
         if (dbKeys.length > 0) {
           const valid = await selectFirstValidShare(dbKeys, {
             febboxApi: febboxAPI,
             timeoutMs: Math.min(15000, Math.max(2000, remainingMs()))
           });
           if (valid) {
+            diag.source = 'supabase';
+            diag.supabaseStatus = 200;
+            diag.supabaseSelected = true;
+            diag.resultCount = 1;
+            logSearchResult();
             return res.json({
               list: [
                 {
@@ -102,34 +196,65 @@ app.get('/api/search', async (req, res) => {
               ]
             });
           }
+          // Supabase had candidates but none validated; fall back to 4get.
+          diag.supabaseStatus = 200;
+        } else {
+          // Supabase queried successfully but returned no match.
+          diag.supabaseStatus = 200;
         }
       } catch (err) {
         // Supabase unavailable/timeout/error -> fall through to 4get.
         // Log only safe diagnostic fields (status/code/message/hint/details) from Supabase response.
         // Never log API keys, Authorization headers, or secret values.
-        const message = err && err.message ? String(err.message) : 'error';
-        console.warn('[search] supabase lookup failed, falling back to 4get:', message);
+        const status = err && typeof err.status === 'number' ? err.status : null;
+        diag.supabaseStatus = status;
+        diag.supabaseErrorCode = err && err.supabase && err.supabase.code ? String(err.supabase.code) : null;
+        diag.supabaseErrorMessage = safeErrorMessage(err);
+        logEvent('warn', 'search_supabase_error', {
+          requestId: req.requestId,
+          status,
+          code: diag.supabaseErrorCode,
+          message: diag.supabaseErrorMessage
+        });
+        console.warn('[search] supabase lookup failed, falling back to 4get:', diag.supabaseErrorMessage);
       }
     }
 
     // 2) 4get fallback: inspect first 5 results, validate each, return first valid.
+    diag.fourgetAttempted = true;
+    diag.fourgetFallbackUsed = true;
     if (remainingMs() < 1000) {
       const err = new Error('Search timed out');
       err.status = 504;
+      diag.fourgetStatus = 504;
+      diag.fourgetErrorMessage = err.message;
+      logSearchResult();
       throw err;
     }
 
-    const candidates = await search4getCandidates({
-      title,
-      year,
-      serviceUrl: searchServiceUrl,
-      timeoutMs: Math.min(searchTimeoutMs, Math.max(1000, remainingMs())),
-      maxResults: 5
-    });
+    let candidates;
+    try {
+      candidates = await search4getCandidates({
+        title,
+        year,
+        serviceUrl: searchServiceUrl,
+        timeoutMs: Math.min(searchTimeoutMs, Math.max(1000, remainingMs())),
+        maxResults: 5
+      });
+      diag.fourgetCandidateCount = Array.isArray(candidates) ? candidates.length : 0;
+      diag.fourgetStatus = 200;
+    } catch (err) {
+      diag.fourgetStatus = err && typeof err.status === 'number' ? err.status : 502;
+      diag.fourgetErrorMessage = safeErrorMessage(err);
+      logSearchResult();
+      throw err;
+    }
 
     if (!candidates.length) {
       const error = new Error('No FebBox share found for this title');
       error.status = 404;
+      diag.fourgetStatus = 404;
+      logSearchResult();
       throw error;
     }
 
@@ -141,8 +266,15 @@ app.get('/api/search', async (req, res) => {
     if (!valid) {
       const error = new Error('No valid FebBox share found for this title');
       error.status = 404;
+      diag.fourgetStatus = 404;
+      logSearchResult();
       throw error;
     }
+
+    diag.source = '4get';
+    diag.fourgetSelected = true;
+    diag.resultCount = 1;
+    logSearchResult();
 
     return res.json({
       list: [
@@ -156,6 +288,12 @@ app.get('/api/search', async (req, res) => {
       ]
     });
   } catch (error) {
+    // If we somehow throw before logging (e.g. unexpected), emit a safe diagnostic.
+    if (!diag.fourgetAttempted && !diag.supabaseAttempted) {
+      // invalid-input cases return earlier; nothing to do
+    } else if (diag.resultCount === 0 && diag.fourgetAttempted && diag.fourgetErrorMessage && !res.headersSent) {
+      // already logged
+    }
     sendError(res, error);
   }
 });

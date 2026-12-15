@@ -96,6 +96,41 @@ function jsonResponse(body, status = 200) {
   });
 }
 
+async function captureLogs(fn) {
+  const entries = [];
+  const original = {
+    log: console.log,
+    warn: console.warn,
+    error: console.error
+  };
+  const push = (level, args) => {
+    const text = args.map((a) => (typeof a === 'string' ? a : JSON.stringify(a))).join(' ');
+    let parsed = null;
+    try { parsed = JSON.parse(text); } catch { parsed = null; }
+    entries.push({ level, text, parsed });
+  };
+  console.log = (...args) => push('log', args);
+  console.warn = (...args) => push('warn', args);
+  console.error = (...args) => push('error', args);
+  try {
+    const result = await fn(entries);
+    return { result, entries };
+  } finally {
+    console.log = original.log;
+    console.warn = original.warn;
+    console.error = original.error;
+  }
+}
+
+function findLog(entries, event, level) {
+  return entries.find((e) => {
+    if (!e.parsed || e.parsed.event !== event) return false;
+    if (!level) return true;
+    // accept either console method name ('log'/'warn'/'error') or payload level ('info'/'warn'/'error')
+    return e.level === level || e.parsed.level === level || (level === 'info' && e.level === 'log');
+  });
+}
+
 function sampleMovieRow(overrides = {}) {
   return {
     id: 1177,
@@ -474,14 +509,11 @@ test('searchSupabaseShares returns share keys on HTTP 200 success', async () => 
 test('GET /api/search falls back to 4get when Supabase returns HTTP 403 and logs safe details', async () => {
   process.env.SUPABASE_URL = 'https://test.supabase.co';
   process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-secret-key';
-  const warnings = [];
-  const originalWarn = console.warn;
-  console.warn = (...args) => warnings.push(args.map((a) => String(a)).join(' '));
   let fourGetCalls = 0;
 
   stubFebboxFileList(async () => [{ fid: 1, is_dir: 0, file_name: 'Movie.mp4' }]);
 
-  try {
+  const { result, entries } = await captureLogs(async () => {
     globalThis.fetch = async (url, opts) => {
       const u = String(url);
       if (u.includes('.supabase.co') || u.includes('/rest/v1/')) {
@@ -500,86 +532,104 @@ test('GET /api/search falls back to 4get when Supabase returns HTTP 403 and logs
       return realFetch(url, opts);
     };
 
-    const { status, body } = await getJson('/api/search?type=movie&title=Real%20Steel&year=2011');
-    assert.equal(status, 200);
-    assert.equal(body.list[0].id, 'FALLBACK1');
-    assert.equal(body.list[0].mid, 'FALLBACK1');
-    assert.equal(fourGetCalls, 1);
+    return await getJson('/api/search?type=movie&title=Real%20Steel&year=2011');
+  });
 
-    const joined = warnings.join('\n');
-    assert.match(joined, /\[search\] supabase lookup failed, falling back to 4get:/);
-    assert.match(joined, /Supabase HTTP 403/);
-    assert.match(joined, /code=42501/);
-    assert.match(joined, /permission denied for table movies/);
-    assert.doesNotMatch(joined, /test-secret-key/);
-    assert.doesNotMatch(joined, /Bearer /);
-  } finally {
-    console.warn = originalWarn;
-  }
+  const { status, body } = result;
+  assert.equal(status, 200);
+  assert.deepEqual(body, {
+    list: [{ id: 'FALLBACK1', mid: 'FALLBACK1', title: 'Real Steel', year: '2011', box_type: 1 }]
+  });
+  assert.equal(fourGetCalls, 1);
+
+  const joined = entries.map((e) => e.text).join('\n');
+  assert.match(joined, /\[search\] supabase lookup failed, falling back to 4get:/);
+  assert.match(joined, /Supabase HTTP 403/);
+  assert.match(joined, /code=42501/);
+  assert.match(joined, /permission denied for table movies/);
+  assert.doesNotMatch(joined, /test-secret-key/);
+  assert.doesNotMatch(joined, /Bearer /);
+  assert.doesNotMatch(joined, /apikey/);
+
+  const searchLog = findLog(entries, 'search_result', 'info');
+  assert.ok(searchLog && searchLog.parsed, 'missing search_result log');
+  assert.equal(searchLog.parsed.source, '4get');
+  assert.equal(searchLog.parsed.supabaseAttempted, true);
+  assert.equal(searchLog.parsed.supabaseStatus, 403);
+  assert.equal(searchLog.parsed.supabaseErrorCode, '42501');
+  assert.match(String(searchLog.parsed.supabaseErrorMessage), /Supabase HTTP 403/);
+  assert.equal(searchLog.parsed.fourgetAttempted, true);
+  assert.equal(searchLog.parsed.fourgetFallbackUsed, true);
+  assert.equal(searchLog.parsed.fourgetSelected, true);
+  assert.equal(searchLog.parsed.resultCount, 1);
+  assert.equal(typeof searchLog.parsed.durationMs, 'number');
+
+  const reqLog = findLog(entries, 'http_request');
+  assert.ok(reqLog && reqLog.parsed, 'missing http_request log');
+  assert.equal(reqLog.parsed.method, 'GET');
+  assert.equal(reqLog.parsed.path, '/api/search');
+  assert.equal(reqLog.parsed.status, 200);
+  assert.equal(typeof reqLog.parsed.requestId, 'string');
 });
 
 
 // --- /api/search route integration (Supabase + 4get + FebBox validation) ---
 
-test('GET /api/search: Supabase valid share -> 4get NOT called, returns share', async () => {
+test('GET /api/search: Supabase valid share -> 4get NOT called, returns share (logs source=supabase)', async () => {
   process.env.SUPABASE_URL = 'https://test.supabase.co';
   process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-key';
   let fourGetCalls = 0;
   let febboxCalls = 0;
 
-  mockSupabaseFetch((url) => {
-    if (url.pathname === '/rest/v1/movies') return jsonResponse([sampleMovieRow()]);
-    if (url.pathname === '/rest/v1/febbox_shares') return jsonResponse([{ share_key: 'DBKEY111', movie_id: 1177, id: 1 }]);
-    return jsonResponse([]);
-  });
   stubFebboxFileList(async (shareKey) => {
     febboxCalls++;
     assert.equal(shareKey, 'DBKEY111');
     return [{ fid: 100, is_dir: 0, file_name: 'Real.Steel.2011.mkv' }];
   });
 
-  await withFakeSearch((req, res) => {
-    fourGetCalls++;
-    res.setHeader('content-type', 'application/json');
-    res.end(JSON.stringify({ status: 'ok', web: [{ url: 'https://www.febbox.com/share/SHOULDNOT' }] }));
-  }, async (serviceUrl) => {
-    // Temporarily point server at this 4get by calling findShareKey not possible; instead use env? server reads env at boot.
-    // We'll call the route but 4get won't be hit because supabase wins. We can't change server's serviceUrl,
-    // but we can assert fourGetCalls stayed 0 by not using the fake server URL. Instead just rely on stub + mock fetch.
+  const { result, entries } = await captureLogs(async () => {
+    globalThis.fetch = async (url, opts) => {
+      const u = String(url);
+      if (u.includes('.supabase.co') || u.includes('/rest/v1/')) {
+        const p = new URL(u);
+        if (p.pathname === '/rest/v1/movies') return jsonResponse([sampleMovieRow()]);
+        if (p.pathname === '/rest/v1/febbox_shares') return jsonResponse([{ share_key: 'DBKEY111', movie_id: 1177, id: 1 }]);
+        return jsonResponse([]);
+      }
+      if (u.startsWith('http://127.0.0.1') || u.startsWith('http://localhost')) return realFetch(url, opts);
+      if (u.includes('/api/v1/web')) { fourGetCalls++; return jsonResponse({ status: 'ok', web: [] }); }
+      return realFetch(url, opts);
+    };
+
+    return await getJson('/api/search?type=movie&title=Real%20Steel&year=2011');
   });
 
-  // Direct route call (server uses configured default 4get URL; but we mock fetch to only handle supabase and localhost)
-  // Ensure any accidental 4get call would fail loudly.
-  const prevFetch = globalThis.fetch;
-  globalThis.fetch = async (url, opts) => {
-    const u = String(url);
-    if (u.includes('.supabase.co') || u.includes('/rest/v1/')) return prevFetch(url, opts); // handled by mockSupabaseFetch
-    if (u.startsWith('http://127.0.0.1') || u.startsWith('http://localhost')) return realFetch(url, opts);
-    if (u.includes('febbox-search') || u.includes('/api/v1/web')) {
-      fourGetCalls++;
-      return jsonResponse({ status: 'ok', web: [{ url: 'https://www.febbox.com/share/SHOULDNOT' }] });
-    }
-    return realFetch(url, opts);
-  };
-  // Re-apply supabase mock on top
-  const supaHandler = (url) => {
-    if (url.pathname === '/rest/v1/movies') return jsonResponse([sampleMovieRow()]);
-    if (url.pathname === '/rest/v1/febbox_shares') return jsonResponse([{ share_key: 'DBKEY111', movie_id: 1177, id: 1 }]);
-    return jsonResponse([]);
-  };
-  globalThis.fetch = async (url, opts) => {
-    const u = String(url);
-    if (u.includes('.supabase.co') || u.includes('/rest/v1/')) return supaHandler(new URL(u), opts);
-    if (u.startsWith('http://127.0.0.1') || u.startsWith('http://localhost')) return realFetch(url, opts);
-    if (u.includes('/api/v1/web')) { fourGetCalls++; return jsonResponse({ status: 'ok', web: [] }); }
-    return realFetch(url, opts);
-  };
-
-  const res = await getJson('/api/search?type=movie&title=Real%20Steel&year=2011');
-  assert.equal(res.status, 200);
-  assert.deepEqual(res.body, { list: [{ id: 'DBKEY111', mid: 'DBKEY111', title: 'Real Steel', year: '2011', box_type: 1 }] });
+  assert.equal(result.status, 200);
+  assert.deepEqual(result.body, { list: [{ id: 'DBKEY111', mid: 'DBKEY111', title: 'Real Steel', year: '2011', box_type: 1 }] });
   assert.equal(fourGetCalls, 0);
   assert.equal(febboxCalls, 1);
+
+  const searchLog = findLog(entries, 'search_result', 'info');
+  assert.ok(searchLog && searchLog.parsed);
+  assert.equal(searchLog.parsed.source, 'supabase');
+  assert.equal(searchLog.parsed.supabaseAttempted, true);
+  assert.equal(searchLog.parsed.supabaseStatus, 200);
+  assert.equal(searchLog.parsed.supabaseSelected, true);
+  assert.equal(searchLog.parsed.fourgetAttempted, false);
+  assert.equal(searchLog.parsed.fourgetFallbackUsed, false);
+  assert.equal(searchLog.parsed.resultCount, 1);
+
+  const reqLog = findLog(entries, 'http_request');
+  assert.ok(reqLog && reqLog.parsed);
+  assert.equal(reqLog.parsed.method, 'GET');
+  assert.equal(reqLog.parsed.path, '/api/search');
+  assert.equal(reqLog.parsed.status, 200);
+  assert.equal(typeof reqLog.parsed.requestId, 'string');
+  assert.equal(typeof reqLog.parsed.durationMs, 'number');
+
+  const joined = entries.map((e) => e.text).join('\n');
+  assert.doesNotMatch(joined, /test-key/);
+  assert.doesNotMatch(joined, /Bearer /);
 });
 
 test('GET /api/search: Supabase returns no results -> falls back to 4get', async () => {
@@ -966,6 +1016,84 @@ test('GET /api/search: 4get 500/invalid JSON returns 502', async () => {
   clearValidationCache();
   const res2 = await getJson('/api/search?type=movie&title=X&year=2001');
   assert.equal(res2.status, 502);
+});
+
+test('GET /api/health is logged as structured request (no query/body secrets)', async () => {
+  const { result, entries } = await captureLogs(async () => getJson('/api/health'));
+  assert.equal(result.status, 200);
+  assert.deepEqual(result.body, { ok: true, febboxAuthConfigured: true });
+
+  const reqLog = findLog(entries, 'http_request');
+  assert.ok(reqLog && reqLog.parsed);
+  assert.equal(reqLog.parsed.method, 'GET');
+  assert.equal(reqLog.parsed.path, '/api/health');
+  assert.equal(reqLog.parsed.status, 200);
+  assert.equal(typeof reqLog.parsed.requestId, 'string');
+  assert.equal(typeof reqLog.parsed.durationMs, 'number');
+  assert.equal(typeof reqLog.parsed.ts, 'string');
+
+  const joined = entries.map((e) => e.text).join('\n');
+  assert.doesNotMatch(joined, /Authorization/i);
+  assert.doesNotMatch(joined, /SUPABASE_/);
+});
+
+test('GET /api/search failed request (400) is logged server-side and response unchanged', async () => {
+  const { result, entries } = await captureLogs(async () => getJson('/api/search?type=movie'));
+  assert.equal(result.status, 400);
+  assert.deepEqual(result.body, { error: "Invalid or missing 'title'" });
+
+  const reqLog = findLog(entries, 'http_request');
+  assert.ok(reqLog && reqLog.parsed);
+  assert.equal(reqLog.parsed.method, 'GET');
+  assert.equal(reqLog.parsed.path, '/api/search');
+  assert.equal(reqLog.parsed.status, 400);
+  assert.equal(typeof reqLog.parsed.durationMs, 'number');
+
+  // No query param values logged (title missing but ensure we didn't dump URL/query)
+  const joined = entries.map((e) => e.text).join('\n');
+  assert.doesNotMatch(joined, /title=/);
+});
+
+test('GET /api/search: both sources return no valid result -> logs source=none and 404 response unchanged', async () => {
+  process.env.SUPABASE_URL = 'https://test.supabase.co';
+  process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-key';
+  stubFebboxFileList(async () => []); // any validated share would be unusable
+
+  const { result, entries } = await captureLogs(async () => {
+    globalThis.fetch = async (url, opts) => {
+      const u = String(url);
+      if (u.includes('.supabase.co') || u.includes('/rest/v1/')) {
+        const p = new URL(u);
+        if (p.pathname === '/rest/v1/movies') return jsonResponse([]);
+        return jsonResponse([]);
+      }
+      if (u.startsWith('http://127.0.0.1') || u.startsWith('http://localhost')) return realFetch(url, opts);
+      if (u.includes('/api/v1/web')) {
+        return jsonResponse({ status: 'ok', web: [{ url: 'https://www.febbox.com/share/NOVALID1' }] });
+      }
+      return realFetch(url, opts);
+    };
+
+    return await getJson('/api/search?type=movie&title=Nope&year=2099');
+  });
+
+  assert.equal(result.status, 404);
+  assert.deepEqual(result.body, { error: 'No valid FebBox share found for this title' });
+
+  const searchLog = findLog(entries, 'search_result');
+  assert.ok(searchLog && searchLog.parsed);
+  assert.equal(searchLog.parsed.source, 'none');
+  assert.equal(searchLog.parsed.supabaseAttempted, true);
+  assert.equal(searchLog.parsed.supabaseStatus, 200);
+  assert.equal(searchLog.parsed.fourgetAttempted, true);
+  assert.equal(searchLog.parsed.fourgetFallbackUsed, true);
+  assert.equal(searchLog.parsed.fourgetSelected, false);
+  assert.equal(searchLog.parsed.resultCount, 0);
+
+  const reqLog = findLog(entries, 'http_request');
+  assert.ok(reqLog && reqLog.parsed);
+  assert.equal(reqLog.parsed.status, 404);
+  assert.equal(reqLog.parsed.path, '/api/search');
 });
 
 test('GET /api/search: Supabase HTTP error falls back to 4get (no 500)', async () => {
