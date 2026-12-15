@@ -10,11 +10,41 @@ import { normalizeTitleForMatch, normalizeYear } from './validation.js';
 
 const DEFAULT_TIMEOUT_MS = 8000;
 
-function getConfig() {
-  const url = process.env.SUPABASE_URL;
-  // Prefer service role key; accept SUPABASE_KEY as fallback.
-  const key = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_KEY || process.env.SUPABASE_ANON_KEY;
+function readEnv(name) {
+  const value = process.env[name];
+  if (typeof value !== 'string') return '';
+  return value.trim();
+}
+
+export function getSupabaseConfig() {
+  const url = readEnv('SUPABASE_URL');
+  // Priority: new secret key, then legacy service role key, then generic/anon fallbacks.
+  const key =
+    readEnv('SUPABASE_SECRET_KEY') ||
+    readEnv('SUPABASE_SERVICE_ROLE_KEY') ||
+    readEnv('SUPABASE_KEY') ||
+    readEnv('SUPABASE_ANON_KEY');
   return { url, key };
+}
+
+function getConfig() {
+  return getSupabaseConfig();
+}
+
+export function isSupabaseSecretApiKey(key) {
+  return typeof key === 'string' && key.trim().startsWith('sb_secret_');
+}
+
+export function buildSupabaseAuthHeaders(key) {
+  const headers = {
+    apikey: key,
+    Accept: 'application/json'
+  };
+  // New sb_secret_ keys are not legacy JWTs; do not send Authorization Bearer for them.
+  if (!isSupabaseSecretApiKey(key)) {
+    headers.Authorization = `Bearer ${key}`;
+  }
+  return headers;
 }
 
 export function isSupabaseConfigured() {
@@ -91,11 +121,7 @@ async function restGet(path) {
   try {
     const resp = await fetch(endpoint, {
       method: 'GET',
-      headers: {
-        apikey: key,
-        Authorization: `Bearer ${key}`,
-        Accept: 'application/json'
-      },
+      headers: buildSupabaseAuthHeaders(key),
       signal: controller.signal
     });
     if (!resp.ok) {

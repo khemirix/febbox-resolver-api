@@ -31,13 +31,25 @@ Errors use `{ "error": "..." }` with a non-2xx status.
 
 ## Configuration
 
-Only three environment variables are supported:
+Server/search environment variables:
 
 | Variable | Default |
 | --- | --- |
 | `PORT` | `3000` |
 | `SEARCH_SERVICE_URL` | `https://febbox-search-searxng.onrender.com` |
 | `SEARCH_TIMEOUT_MS` | `18000` (clamped to 1000-60000) |
+
+Supabase (optional, primary search source; 4get remains fallback):
+
+| Variable | Notes |
+| --- | --- |
+| `SUPABASE_URL` | Supabase project URL (same project as the key). |
+| `SUPABASE_SECRET_KEY` | **Preferred.** New Supabase secret key (`sb_secret_...`). Sent as `apikey` header only (no `Authorization: Bearer`). |
+| `SUPABASE_SERVICE_ROLE_KEY` | Legacy JWT service-role key (backward compatible). Sent as `apikey` + `Authorization: Bearer`. |
+| `SUPABASE_KEY` / `SUPABASE_ANON_KEY` | Optional fallbacks supported by code. Legacy JWT-style keys also sent as `apikey` + `Authorization: Bearer`. |
+| `SUPABASE_TIMEOUT_MS` | Optional. Default `8000` (clamped 500-30000). |
+
+Key selection priority: `SUPABASE_SECRET_KEY` > `SUPABASE_SERVICE_ROLE_KEY` > `SUPABASE_KEY` > `SUPABASE_ANON_KEY`.
 
 The FebBox session is bundled in `src/FebBoxApi.js` as before. It is never
 logged or returned by the API.

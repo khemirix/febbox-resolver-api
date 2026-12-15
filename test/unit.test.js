@@ -5,7 +5,7 @@ import http from 'node:http';
 import app, { febboxAPI } from '../src/server.js';
 import { buildSearchQuery, extractShareKey, findShareKey, search4getCandidates } from '../src/search.js';
 import { clearValidationCache } from '../src/shareValidation.js';
-import { formatSupabaseHttpError, readSupabaseErrorDetails, searchSupabaseShares } from '../src/supabase.js';
+import { buildSupabaseAuthHeaders, formatSupabaseHttpError, isSupabaseSecretApiKey, readSupabaseErrorDetails, searchSupabaseShares } from '../src/supabase.js';
 import {
   isShareKey,
   normalizeTitle,
@@ -36,8 +36,10 @@ beforeEach(() => {
 afterEach(() => {
   globalThis.fetch = realFetch;
   delete process.env.SUPABASE_URL;
+  delete process.env.SUPABASE_SECRET_KEY;
   delete process.env.SUPABASE_SERVICE_ROLE_KEY;
   delete process.env.SUPABASE_KEY;
+  delete process.env.SUPABASE_ANON_KEY;
   // restore febboxAPI methods if a test stubbed them
   if (febboxAPI.__originalGetFileList) {
     febboxAPI.getFileList = febboxAPI.__originalGetFileList;
@@ -275,11 +277,66 @@ test('findShareKey maps a 4get error status to 502', async () => {
 
 // --- Supabase lookup (mocked) ---
 
+test('buildSupabaseAuthHeaders uses apikey only for sb_secret_ keys', () => {
+  const headers = buildSupabaseAuthHeaders('sb_secret_test_value');
+  assert.deepEqual(headers, {
+    apikey: 'sb_secret_test_value',
+    Accept: 'application/json'
+  });
+  assert.equal('Authorization' in headers, false);
+  assert.equal(isSupabaseSecretApiKey('sb_secret_test_value'), true);
+});
+
+test('buildSupabaseAuthHeaders preserves Bearer for legacy JWT keys', () => {
+  const jwt = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.legacy.test';
+  const headers = buildSupabaseAuthHeaders(jwt);
+  assert.deepEqual(headers, {
+    apikey: jwt,
+    Authorization: `Bearer ${jwt}`,
+    Accept: 'application/json'
+  });
+  assert.equal(isSupabaseSecretApiKey(jwt), false);
+});
+
 test('searchSupabaseShares returns [] when not configured', async () => {
   delete process.env.SUPABASE_URL;
+  delete process.env.SUPABASE_SECRET_KEY;
   delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+  delete process.env.SUPABASE_KEY;
+  delete process.env.SUPABASE_ANON_KEY;
   const res = await searchSupabaseShares({ title: 'Real Steel', year: '2011', mediaType: 'movie' });
   assert.deepEqual(res, { configured: false, keys: [] });
+});
+
+test('searchSupabaseShares prefers SUPABASE_SECRET_KEY and omits Authorization for sb_secret_ keys', async () => {
+  process.env.SUPABASE_URL = 'https://test.supabase.co';
+  process.env.SUPABASE_SECRET_KEY = 'sb_secret_new_key';
+  process.env.SUPABASE_SERVICE_ROLE_KEY = 'legacy-jwt-should-not-be-used';
+  mockSupabaseFetch((url, opts) => {
+    assert.equal(opts.headers.apikey, 'sb_secret_new_key');
+    assert.equal(('Authorization' in opts.headers), false);
+    if (url.pathname === '/rest/v1/movies') return jsonResponse([sampleMovieRow()]);
+    if (url.pathname === '/rest/v1/febbox_shares') return jsonResponse([{ share_key: 'hRXqUnLm', movie_id: 1177, id: 1176 }]);
+    return jsonResponse([], 404);
+  });
+
+  const res = await searchSupabaseShares({ title: 'Real Steel', year: '2011', mediaType: 'movie' });
+  assert.deepEqual(res, { configured: true, keys: ['hRXqUnLm'] });
+});
+
+test('searchSupabaseShares sends apikey + Authorization Bearer for legacy JWT keys', async () => {
+  process.env.SUPABASE_URL = 'https://test.supabase.co';
+  process.env.SUPABASE_SERVICE_ROLE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.legacy.test';
+  mockSupabaseFetch((url, opts) => {
+    assert.equal(opts.headers.apikey, 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.legacy.test');
+    assert.equal(opts.headers.Authorization, 'Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.legacy.test');
+    if (url.pathname === '/rest/v1/movies') return jsonResponse([sampleMovieRow()]);
+    if (url.pathname === '/rest/v1/febbox_shares') return jsonResponse([{ share_key: 'hRXqUnLm', movie_id: 1177, id: 1176 }]);
+    return jsonResponse([], 404);
+  });
+
+  const res = await searchSupabaseShares({ title: 'Real Steel', year: '2011', mediaType: 'movie' });
+  assert.deepEqual(res, { configured: true, keys: ['hRXqUnLm'] });
 });
 
 test('searchSupabaseShares finds movie by normalized title+year+type and returns share keys', async () => {
