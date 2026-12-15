@@ -13,6 +13,22 @@ export function normalizeTitle(value) {
     .slice(0, 200);
 }
 
+/**
+ * Normalize a title for matching/comparison (case, punctuation, whitespace).
+ * Used for Supabase title matching; does NOT affect the search query format.
+ */
+export function normalizeTitleForMatch(value) {
+  let s = String(value ?? '');
+  // strip diacritics
+  s = s.normalize('NFKD').replace(/[\u0300-\u036f]/g, '');
+  s = s.toLowerCase();
+  s = s.replace(/&/g, ' and ');
+  s = s.replace(/['’`]/g, '');
+  // keep letters/numbers, collapse rest to space
+  s = s.replace(/[^a-z0-9]+/g, ' ');
+  return s.replace(/\s+/g, ' ').trim();
+}
+
 export function normalizeYear(value) {
   const year = String(value ?? '').trim();
   return /^\d{4}$/.test(year) ? year : '';

@@ -1,12 +1,15 @@
-import { test, before, after } from 'node:test';
+import { test, before, after, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import http from 'node:http';
-import app from '../src/server.js';
-import { buildSearchQuery, extractShareKey, findShareKey } from '../src/search.js';
+import app, { febboxAPI } from '../src/server.js';
+import { buildSearchQuery, extractShareKey, findShareKey, search4getCandidates } from '../src/search.js';
+import { clearValidationCache } from '../src/shareValidation.js';
+import { searchSupabaseShares } from '../src/supabase.js';
 import {
   isShareKey,
   normalizeTitle,
+  normalizeTitleForMatch,
   normalizeYear,
   parseMediaType,
   parseNumericId
@@ -14,6 +17,7 @@ import {
 
 let server;
 let base;
+const realFetch = globalThis.fetch;
 
 before(async () => {
   server = app.listen(0, '127.0.0.1');
@@ -25,10 +29,80 @@ after(() => {
   server.close();
 });
 
+beforeEach(() => {
+  clearValidationCache();
+});
+
+afterEach(() => {
+  globalThis.fetch = realFetch;
+  delete process.env.SUPABASE_URL;
+  delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+  delete process.env.SUPABASE_KEY;
+  // restore febboxAPI methods if a test stubbed them
+  if (febboxAPI.__originalGetFileList) {
+    febboxAPI.getFileList = febboxAPI.__originalGetFileList;
+    delete febboxAPI.__originalGetFileList;
+  }
+});
+
 async function getJson(path) {
   const response = await fetch(base + path);
   const body = await response.json();
   return { status: response.status, body };
+}
+
+function stubFebboxFileList(fn) {
+  if (!febboxAPI.__originalGetFileList) febboxAPI.__originalGetFileList = febboxAPI.getFileList;
+  febboxAPI.getFileList = fn;
+}
+
+async function withFakeSearch(bodyOrHandler, fn) {
+  const fake = http.createServer((req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    if (typeof bodyOrHandler === 'function') {
+      return bodyOrHandler(req, res, u);
+    }
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify(bodyOrHandler));
+  });
+  fake.listen(0, '127.0.0.1');
+  await once(fake, 'listening');
+  try {
+    return await fn(`http://127.0.0.1:${fake.address().port}`);
+  } finally {
+    fake.close();
+  }
+}
+
+function mockSupabaseFetch(handler) {
+  globalThis.fetch = async (url, opts) => {
+    const u = String(url);
+    if (u.startsWith('http://127.0.0.1') || u.startsWith('http://localhost')) {
+      return realFetch(url, opts);
+    }
+    if (u.includes('.supabase.co') || u.includes('/rest/v1/')) {
+      return handler(new URL(u), opts);
+    }
+    return realFetch(url, opts);
+  };
+}
+
+function jsonResponse(body, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json' }
+  });
+}
+
+function sampleMovieRow(overrides = {}) {
+  return {
+    id: 1177,
+    tmdb_id: 39254,
+    media_type: 'movie',
+    title: 'Real Steel',
+    year: 2011,
+    ...overrides
+  };
 }
 
 test('builds the Startpage query with and without a year', () => {
@@ -70,6 +144,7 @@ test('validates helper inputs', () => {
   assert.equal(parseNumericId('0'), '0');
   assert.equal(parseNumericId('0', { allowZero: false }), null);
   assert.equal(parseNumericId('12x'), null);
+  assert.equal(normalizeTitleForMatch("  Spider-Man: Homecoming (2017)  "), 'spider man homecoming 2017');
 });
 
 test('GET /api/health keeps the old response shape', async () => {
@@ -116,27 +191,51 @@ test('GET /api/febbox/files and links validate input before calling FebBox', asy
   assert.equal(badFid.status, 400);
 });
 
-async function withFakeSearch(body, fn) {
-  const fake = http.createServer((req, res) => {
-    res.setHeader('content-type', 'application/json');
-    res.end(JSON.stringify(body));
-  });
-  fake.listen(0, '127.0.0.1');
-  await once(fake, 'listening');
-  try {
-    return await fn(`http://127.0.0.1:${fake.address().port}`);
-  } finally {
-    fake.close();
-  }
-}
+// --- 4get candidate extraction ---
 
-test('findShareKey uses web[0] and never falls back to web[1]', async () => {
+test('search4getCandidates inspects first 5 results, skips invalid/dupes, preserves order', async () => {
+  await withFakeSearch(
+    {
+      status: 'ok',
+      web: [
+        { url: 'https://evil.example/share/BADKEY' },
+        { url: 'https://www.febbox.com/share/GOODKEY1' },
+        { url: 'https://www.febbox.com/share/GOODKEY1' }, // duplicate
+        { url: 'not-a-url' },
+        { url: 'https://www.febbox.com/share/GOODKEY2' },
+        { url: 'https://www.febbox.com/share/GOODKEY3' } // 6th, should be ignored
+      ]
+    },
+    async (serviceUrl) => {
+      const candidates = await search4getCandidates({ title: 'Test', year: '2000', serviceUrl, timeoutMs: 5000, maxResults: 5 });
+      assert.deepEqual(candidates.map((c) => c.shareKey), ['GOODKEY1', 'GOODKEY2']);
+    }
+  );
+});
+
+test('findShareKey returns first extracted valid key from 4get results (skips invalid leading results)', async () => {
   await withFakeSearch(
     {
       status: 'ok',
       web: [
         { url: 'https://evil.example/share/BADKEY' },
         { url: 'https://www.febbox.com/share/GOODKEY1' }
+      ]
+    },
+    async (serviceUrl) => {
+      const found = await findShareKey({ title: 'Test', year: '2000', serviceUrl, timeoutMs: 5000 });
+      assert.equal(found.shareKey, 'GOODKEY1');
+    }
+  );
+});
+
+test('findShareKey rejects when no valid FebBox share URL is found in results', async () => {
+  await withFakeSearch(
+    {
+      status: 'ok',
+      web: [
+        { url: 'https://evil.example/share/BADKEY' },
+        { url: 'https://www.febbox.com/file/NOPE' }
       ]
     },
     async (serviceUrl) => {
@@ -172,4 +271,525 @@ test('findShareKey maps a 4get error status to 502', async () => {
       (error) => error.status === 502
     );
   });
+});
+
+// --- Supabase lookup (mocked) ---
+
+test('searchSupabaseShares returns [] when not configured', async () => {
+  delete process.env.SUPABASE_URL;
+  delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const res = await searchSupabaseShares({ title: 'Real Steel', year: '2011', mediaType: 'movie' });
+  assert.deepEqual(res, { configured: false, keys: [] });
+});
+
+test('searchSupabaseShares finds movie by normalized title+year+type and returns share keys', async () => {
+  process.env.SUPABASE_URL = 'https://test.supabase.co';
+  process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-key';
+  mockSupabaseFetch((url) => {
+    if (url.pathname === '/rest/v1/movies') {
+      assert.equal(url.searchParams.get('normalized_title'), 'eq.real steel');
+      assert.equal(url.searchParams.get('media_type'), 'eq.movie');
+      assert.equal(url.searchParams.get('year'), 'eq.2011');
+      return jsonResponse([sampleMovieRow()]);
+    }
+    if (url.pathname === '/rest/v1/febbox_shares') {
+      assert.equal(url.searchParams.get('movie_id'), 'eq.1177');
+      return jsonResponse([
+        { share_key: 'hRXqUnLm', movie_id: 1177, id: 1176 },
+        { share_key: 'SECONDKEY', movie_id: 1177, id: 1177 }
+      ]);
+    }
+    return jsonResponse([]);
+  });
+  const res = await searchSupabaseShares({ title: 'Real  Steel!!', year: '2011', mediaType: 'movie' });
+  assert.equal(res.configured, true);
+  assert.deepEqual(res.keys, ['hRXqUnLm', 'SECONDKEY']);
+});
+
+test('searchSupabaseShares respects media type (tv vs movie)', async () => {
+  process.env.SUPABASE_URL = 'https://test.supabase.co';
+  process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-key';
+  mockSupabaseFetch((url) => {
+    if (url.pathname === '/rest/v1/movies') {
+      assert.equal(url.searchParams.get('media_type'), 'eq.tv');
+      return jsonResponse([]);
+    }
+    return jsonResponse([]);
+  });
+  const res = await searchSupabaseShares({ title: 'Some Show', year: '2020', mediaType: 'tv' });
+  assert.deepEqual(res.keys, []);
+});
+
+// --- /api/search route integration (Supabase + 4get + FebBox validation) ---
+
+test('GET /api/search: Supabase valid share -> 4get NOT called, returns share', async () => {
+  process.env.SUPABASE_URL = 'https://test.supabase.co';
+  process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-key';
+  let fourGetCalls = 0;
+  let febboxCalls = 0;
+
+  mockSupabaseFetch((url) => {
+    if (url.pathname === '/rest/v1/movies') return jsonResponse([sampleMovieRow()]);
+    if (url.pathname === '/rest/v1/febbox_shares') return jsonResponse([{ share_key: 'DBKEY111', movie_id: 1177, id: 1 }]);
+    return jsonResponse([]);
+  });
+  stubFebboxFileList(async (shareKey) => {
+    febboxCalls++;
+    assert.equal(shareKey, 'DBKEY111');
+    return [{ fid: 100, is_dir: 0, file_name: 'Real.Steel.2011.mkv' }];
+  });
+
+  await withFakeSearch((req, res) => {
+    fourGetCalls++;
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({ status: 'ok', web: [{ url: 'https://www.febbox.com/share/SHOULDNOT' }] }));
+  }, async (serviceUrl) => {
+    // Temporarily point server at this 4get by calling findShareKey not possible; instead use env? server reads env at boot.
+    // We'll call the route but 4get won't be hit because supabase wins. We can't change server's serviceUrl,
+    // but we can assert fourGetCalls stayed 0 by not using the fake server URL. Instead just rely on stub + mock fetch.
+  });
+
+  // Direct route call (server uses configured default 4get URL; but we mock fetch to only handle supabase and localhost)
+  // Ensure any accidental 4get call would fail loudly.
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = async (url, opts) => {
+    const u = String(url);
+    if (u.includes('.supabase.co') || u.includes('/rest/v1/')) return prevFetch(url, opts); // handled by mockSupabaseFetch
+    if (u.startsWith('http://127.0.0.1') || u.startsWith('http://localhost')) return realFetch(url, opts);
+    if (u.includes('febbox-search') || u.includes('/api/v1/web')) {
+      fourGetCalls++;
+      return jsonResponse({ status: 'ok', web: [{ url: 'https://www.febbox.com/share/SHOULDNOT' }] });
+    }
+    return realFetch(url, opts);
+  };
+  // Re-apply supabase mock on top
+  const supaHandler = (url) => {
+    if (url.pathname === '/rest/v1/movies') return jsonResponse([sampleMovieRow()]);
+    if (url.pathname === '/rest/v1/febbox_shares') return jsonResponse([{ share_key: 'DBKEY111', movie_id: 1177, id: 1 }]);
+    return jsonResponse([]);
+  };
+  globalThis.fetch = async (url, opts) => {
+    const u = String(url);
+    if (u.includes('.supabase.co') || u.includes('/rest/v1/')) return supaHandler(new URL(u), opts);
+    if (u.startsWith('http://127.0.0.1') || u.startsWith('http://localhost')) return realFetch(url, opts);
+    if (u.includes('/api/v1/web')) { fourGetCalls++; return jsonResponse({ status: 'ok', web: [] }); }
+    return realFetch(url, opts);
+  };
+
+  const res = await getJson('/api/search?type=movie&title=Real%20Steel&year=2011');
+  assert.equal(res.status, 200);
+  assert.deepEqual(res.body, { list: [{ id: 'DBKEY111', mid: 'DBKEY111', title: 'Real Steel', year: '2011', box_type: 1 }] });
+  assert.equal(fourGetCalls, 0);
+  assert.equal(febboxCalls, 1);
+});
+
+test('GET /api/search: Supabase returns no results -> falls back to 4get', async () => {
+  process.env.SUPABASE_URL = 'https://test.supabase.co';
+  process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-key';
+  let fourGetCalls = 0;
+  stubFebboxFileList(async (shareKey) => {
+    if (shareKey === 'WEBKEY22') return [{ fid: 5, is_dir: 0, file_name: 'movie.mp4' }];
+    throw new Error('unexpected shareKey ' + shareKey);
+  });
+
+  globalThis.fetch = async (url, opts) => {
+    const u = String(url);
+    if (u.includes('.supabase.co') || u.includes('/rest/v1/')) {
+      const p = new URL(u);
+      if (p.pathname === '/rest/v1/movies') return jsonResponse([]);
+      if (p.pathname === '/rest/v1/febbox_shares') return jsonResponse([]);
+      return jsonResponse([]);
+    }
+    if (u.startsWith('http://127.0.0.1') || u.startsWith('http://localhost')) return realFetch(url, opts);
+    if (u.includes('/api/v1/web')) {
+      fourGetCalls++;
+      return jsonResponse({ status: 'ok', web: [{ url: 'https://www.febbox.com/share/WEBKEY22' }] });
+    }
+    return realFetch(url, opts);
+  };
+
+  const res = await getJson('/api/search?type=movie&title=Unknown%20Movie&year=2099');
+  assert.equal(res.status, 200);
+  assert.equal(res.body.list[0].id, 'WEBKEY22');
+  assert.equal(fourGetCalls, 1);
+});
+
+test('GET /api/search: Supabase has invalid share -> falls back to 4get', async () => {
+  process.env.SUPABASE_URL = 'https://test.supabase.co';
+  process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-key';
+  let fourGetCalls = 0;
+
+  stubFebboxFileList(async (shareKey) => {
+    if (shareKey === 'DEAD_DB_KEY') throw new Error('Febbox returned an invalid file list');
+    if (shareKey === 'LIVEWEBKEY') return [{ fid: 9, is_dir: 0, file_name: 'ok.mkv' }];
+    throw new Error('unexpected ' + shareKey);
+  });
+
+  globalThis.fetch = async (url, opts) => {
+    const u = String(url);
+    if (u.includes('.supabase.co') || u.includes('/rest/v1/')) {
+      const p = new URL(u);
+      if (p.pathname === '/rest/v1/movies') return jsonResponse([sampleMovieRow()]);
+      if (p.pathname === '/rest/v1/febbox_shares') return jsonResponse([{ share_key: 'DEAD_DB_KEY', movie_id: 1177, id: 1 }]);
+      return jsonResponse([]);
+    }
+    if (u.startsWith('http://127.0.0.1') || u.startsWith('http://localhost')) return realFetch(url, opts);
+    if (u.includes('/api/v1/web')) {
+      fourGetCalls++;
+      return jsonResponse({ status: 'ok', web: [{ url: 'https://www.febbox.com/share/LIVEWEBKEY' }] });
+    }
+    return realFetch(url, opts);
+  };
+
+  const res = await getJson('/api/search?type=movie&title=Real%20Steel&year=2011');
+  assert.equal(res.status, 200);
+  assert.equal(res.body.list[0].id, 'LIVEWEBKEY');
+  assert.equal(fourGetCalls, 1);
+});
+
+test('GET /api/search: Supabase unavailable (network error) -> falls back to 4get', async () => {
+  process.env.SUPABASE_URL = 'https://test.supabase.co';
+  process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-key';
+  let fourGetCalls = 0;
+
+  stubFebboxFileList(async (shareKey) => {
+    if (shareKey === 'WEBOK') return [{ fid: 1, is_dir: 0, file_name: 'f.mp4' }];
+    throw new Error('unexpected');
+  });
+
+  globalThis.fetch = async (url, opts) => {
+    const u = String(url);
+    if (u.includes('.supabase.co') || u.includes('/rest/v1/')) {
+      throw new Error('ECONNREFUSED');
+    }
+    if (u.startsWith('http://127.0.0.1') || u.startsWith('http://localhost')) return realFetch(url, opts);
+    if (u.includes('/api/v1/web')) {
+      fourGetCalls++;
+      return jsonResponse({ status: 'ok', web: [{ url: 'https://www.febbox.com/share/WEBOK' }] });
+    }
+    return realFetch(url, opts);
+  };
+
+  const res = await getJson('/api/search?type=movie&title=Real%20Steel&year=2011');
+  assert.equal(res.status, 200);
+  assert.equal(res.body.list[0].id, 'WEBOK');
+  assert.equal(fourGetCalls, 1);
+});
+
+test('GET /api/search: 4get first result invalid share, second valid -> returns second', async () => {
+  delete process.env.SUPABASE_URL;
+  delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+
+  stubFebboxFileList(async (shareKey) => {
+    if (shareKey === 'BAD1') return []; // empty share
+    if (shareKey === 'GOOD2') return [{ fid: 10, is_dir: 0, file_name: 'movie.mkv' }];
+    throw new Error('unexpected ' + shareKey);
+  });
+
+  globalThis.fetch = async (url, opts) => {
+    const u = String(url);
+    if (u.startsWith('http://127.0.0.1') || u.startsWith('http://localhost')) return realFetch(url, opts);
+    if (u.includes('/api/v1/web')) {
+      return jsonResponse({
+        status: 'ok',
+        web: [
+          { url: 'https://www.febbox.com/share/BAD1' },
+          { url: 'https://www.febbox.com/share/GOOD2' }
+        ]
+      });
+    }
+    return realFetch(url, opts);
+  };
+
+  const res = await getJson('/api/search?type=movie&title=Test&year=2000');
+  assert.equal(res.status, 200);
+  assert.equal(res.body.list[0].id, 'GOOD2');
+});
+
+test('GET /api/search: first four 4get results invalid, fifth valid -> returns fifth', async () => {
+  delete process.env.SUPABASE_URL;
+  delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+
+  stubFebboxFileList(async (shareKey) => {
+    if (shareKey === 'BAD1') throw new Error('Febbox returned an invalid file list');
+    if (shareKey === 'BAD2') return []; // empty
+    if (shareKey === 'BAD3') return [{ fid: 0, is_dir: 1, file_name: 'folder' }]; // only dir, no video fid usable
+    if (shareKey === 'BAD4') return [{ is_dir: 0, file_name: 'nofid' }]; // no fid
+    if (shareKey === 'GOOD5') return [{ fid: 55, is_dir: 0, file_name: 'real.mp4' }];
+    throw new Error('unexpected ' + shareKey);
+  });
+
+  globalThis.fetch = async (url, opts) => {
+    const u = String(url);
+    if (u.startsWith('http://127.0.0.1') || u.startsWith('http://localhost')) return realFetch(url, opts);
+    if (u.includes('/api/v1/web')) {
+      return jsonResponse({
+        status: 'ok',
+        web: [
+          { url: 'https://www.febbox.com/share/BAD1' },
+          { url: 'https://www.febbox.com/share/BAD2' },
+          { url: 'https://www.febbox.com/share/BAD3' },
+          { url: 'https://www.febbox.com/share/BAD4' },
+          { url: 'https://www.febbox.com/share/GOOD5' }
+        ]
+      });
+    }
+    return realFetch(url, opts);
+  };
+
+  const res = await getJson('/api/search?type=movie&title=Test&year=2000');
+  assert.equal(res.status, 200);
+  assert.equal(res.body.list[0].id, 'GOOD5');
+});
+
+test('GET /api/search: all five 4get results invalid -> clear 404', async () => {
+  delete process.env.SUPABASE_URL;
+  delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+
+  stubFebboxFileList(async () => {
+    throw new Error('Febbox returned an invalid file list');
+  });
+
+  globalThis.fetch = async (url, opts) => {
+    const u = String(url);
+    if (u.startsWith('http://127.0.0.1') || u.startsWith('http://localhost')) return realFetch(url, opts);
+    if (u.includes('/api/v1/web')) {
+      return jsonResponse({
+        status: 'ok',
+        web: [
+          { url: 'https://www.febbox.com/share/BAD1' },
+          { url: 'https://www.febbox.com/share/BAD2' },
+          { url: 'https://www.febbox.com/share/BAD3' },
+          { url: 'https://www.febbox.com/share/BAD4' },
+          { url: 'https://www.febbox.com/share/BAD5' }
+        ]
+      });
+    }
+    return realFetch(url, opts);
+  };
+
+  const res = await getJson('/api/search?type=movie&title=Nothing&year=2000');
+  assert.equal(res.status, 404);
+  assert.match(res.body.error, /No valid FebBox share found/i);
+});
+
+test('GET /api/search: duplicate share URLs in 4get results are not validated twice', async () => {
+  delete process.env.SUPABASE_URL;
+  delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const calls = [];
+
+  stubFebboxFileList(async (shareKey) => {
+    calls.push(shareKey);
+    if (shareKey === 'DUPEKEY') return []; // invalid
+    if (shareKey === 'GOODKEY') return [{ fid: 1, is_dir: 0, file_name: 'x.mkv' }];
+    throw new Error('unexpected');
+  });
+
+  globalThis.fetch = async (url, opts) => {
+    const u = String(url);
+    if (u.startsWith('http://127.0.0.1') || u.startsWith('http://localhost')) return realFetch(url, opts);
+    if (u.includes('/api/v1/web')) {
+      return jsonResponse({
+        status: 'ok',
+        web: [
+          { url: 'https://www.febbox.com/share/DUPEKEY' },
+          { url: 'https://www.febbox.com/share/DUPEKEY' }, // dup
+          { url: 'https://febbox.com/share/DUPEKEY' },      // dup different host form
+          { url: 'https://www.febbox.com/share/GOODKEY' }
+        ]
+      });
+    }
+    return realFetch(url, opts);
+  };
+
+  const res = await getJson('/api/search?type=movie&title=Dup&year=2000');
+  assert.equal(res.status, 200);
+  assert.equal(res.body.list[0].id, 'GOODKEY');
+  // DUPEKEY validated only once, GOODKEY once
+  assert.deepEqual(calls, ['DUPEKEY', 'GOODKEY']);
+});
+
+test('GET /api/search: ignores invalid domains/malformed URLs and uses valid febbox share', async () => {
+  delete process.env.SUPABASE_URL;
+  delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+
+  stubFebboxFileList(async (shareKey) => {
+    if (shareKey === 'REALKEY') return [{ fid: 7, is_dir: 0, file_name: 'v.mp4' }];
+    throw new Error('unexpected ' + shareKey);
+  });
+
+  globalThis.fetch = async (url, opts) => {
+    const u = String(url);
+    if (u.startsWith('http://127.0.0.1') || u.startsWith('http://localhost')) return realFetch(url, opts);
+    if (u.includes('/api/v1/web')) {
+      return jsonResponse({
+        status: 'ok',
+        web: [
+          { url: 'https://evil.febbox.com/share/BAD' },
+          { url: 'https://febbox.com.evil/share/BAD' },
+          { url: 'javascript:alert(1)' },
+          { url: 'https://www.febbox.com/share/' },
+          { url: 'https://www.febbox.com/share/REALKEY' }
+        ]
+      });
+    }
+    return realFetch(url, opts);
+  };
+
+  const res = await getJson('/api/search?type=tv&title=Show&year=2021');
+  assert.equal(res.status, 200);
+  assert.equal(res.body.list[0].id, 'REALKEY');
+  assert.equal(res.body.list[0].box_type, 2);
+});
+
+test('GET /api/search: empty share (no files) and share without video files are skipped', async () => {
+  delete process.env.SUPABASE_URL;
+  delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const calls = [];
+
+  stubFebboxFileList(async (shareKey) => {
+    calls.push(shareKey);
+    if (shareKey === 'EMPTY') return [];
+    if (shareKey === 'NOVIDEO') return [
+      { fid: 1, is_dir: 1, file_name: 'Season 1' }, // dir only
+      { fid: 0, is_dir: 0, file_name: 'readme.txt' } // fid 0 / not usable
+    ];
+    if (shareKey === 'HASVIDEO') return [
+      { fid: 1, is_dir: 1, file_name: 'Extras' },
+      { fid: 22, is_dir: 0, file_name: 'Episode.01.mkv' }
+    ];
+    throw new Error('unexpected ' + shareKey);
+  });
+
+  globalThis.fetch = async (url, opts) => {
+    const u = String(url);
+    if (u.startsWith('http://127.0.0.1') || u.startsWith('http://localhost')) return realFetch(url, opts);
+    if (u.includes('/api/v1/web')) {
+      return jsonResponse({
+        status: 'ok',
+        web: [
+          { url: 'https://www.febbox.com/share/EMPTY' },
+          { url: 'https://www.febbox.com/share/NOVIDEO' },
+          { url: 'https://www.febbox.com/share/HASVIDEO' }
+        ]
+      });
+    }
+    return realFetch(url, opts);
+  };
+
+  const res = await getJson('/api/search?type=tv&title=Show&year=2021');
+  assert.equal(res.status, 200);
+  assert.equal(res.body.list[0].id, 'HASVIDEO');
+  assert.deepEqual(calls, ['EMPTY', 'NOVIDEO', 'HASVIDEO']);
+});
+
+test('GET /api/search: movie and TV type are preserved in response and used for supabase filter', async () => {
+  process.env.SUPABASE_URL = 'https://test.supabase.co';
+  process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-key';
+  const seenTypes = [];
+
+  stubFebboxFileList(async () => [{ fid: 1, is_dir: 0, file_name: 'v.mkv' }]);
+
+  globalThis.fetch = async (url, opts) => {
+    const u = String(url);
+    if (u.includes('.supabase.co') || u.includes('/rest/v1/')) {
+      const p = new URL(u);
+      if (p.pathname === '/rest/v1/movies') {
+        seenTypes.push(p.searchParams.get('media_type'));
+        const mt = p.searchParams.get('media_type');
+        return jsonResponse([sampleMovieRow({ id: mt === 'eq.tv' ? 200 : 100, media_type: mt === 'eq.tv' ? 'tv' : 'movie' })]);
+      }
+      if (p.pathname === '/rest/v1/febbox_shares') {
+        const movieId = p.searchParams.get('movie_id');
+        return jsonResponse([{ share_key: movieId === 'eq.200' ? 'TVKEY' : 'MOVIEKEY', movie_id: movieId === 'eq.200' ? 200 : 100, id: 1 }]);
+      }
+      return jsonResponse([]);
+    }
+    if (u.startsWith('http://127.0.0.1') || u.startsWith('http://localhost')) return realFetch(url, opts);
+    return realFetch(url, opts);
+  };
+
+  const movie = await getJson('/api/search?type=movie&title=Real%20Steel&year=2011');
+  assert.equal(movie.status, 200);
+  assert.equal(movie.body.list[0].box_type, 1);
+  assert.equal(movie.body.list[0].id, 'MOVIEKEY');
+
+  clearValidationCache();
+  const tv = await getJson('/api/search?type=tv&title=Real%20Steel&year=2011');
+  assert.equal(tv.status, 200);
+  assert.equal(tv.body.list[0].box_type, 2);
+  assert.equal(tv.body.list[0].id, 'TVKEY');
+
+  assert.deepEqual(seenTypes, ['eq.movie', 'eq.tv']);
+});
+
+test('GET /api/search: 4get timeout returns 504', async () => {
+  delete process.env.SUPABASE_URL;
+  delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+
+  globalThis.fetch = async (url, opts) => {
+    const u = String(url);
+    if (u.startsWith('http://127.0.0.1') || u.startsWith('http://localhost')) return realFetch(url, opts);
+    if (u.includes('/api/v1/web')) {
+      const err = new Error('The operation was aborted due to timeout');
+      err.name = 'TimeoutError';
+      throw err;
+    }
+    return realFetch(url, opts);
+  };
+
+  const res = await getJson('/api/search?type=movie&title=Slow&year=2000');
+  assert.equal(res.status, 504);
+  assert.match(res.body.error, /timed out/i);
+});
+
+test('GET /api/search: 4get 500/invalid JSON returns 502', async () => {
+  delete process.env.SUPABASE_URL;
+  delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+
+  // HTTP 500
+  globalThis.fetch = async (url, opts) => {
+    const u = String(url);
+    if (u.startsWith('http://127.0.0.1') || u.startsWith('http://localhost')) return realFetch(url, opts);
+    if (u.includes('/api/v1/web')) return new Response('oops', { status: 500 });
+    return realFetch(url, opts);
+  };
+  const res1 = await getJson('/api/search?type=movie&title=X&year=2000');
+  assert.equal(res1.status, 502);
+
+  // invalid JSON
+  globalThis.fetch = async (url, opts) => {
+    const u = String(url);
+    if (u.startsWith('http://127.0.0.1') || u.startsWith('http://localhost')) return realFetch(url, opts);
+    if (u.includes('/api/v1/web')) return new Response('not json', { status: 200, headers: { 'content-type': 'application/json' } });
+    return realFetch(url, opts);
+  };
+  clearValidationCache();
+  const res2 = await getJson('/api/search?type=movie&title=X&year=2001');
+  assert.equal(res2.status, 502);
+});
+
+test('GET /api/search: Supabase HTTP error falls back to 4get (no 500)', async () => {
+  process.env.SUPABASE_URL = 'https://test.supabase.co';
+  process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-key';
+  let fourGetCalls = 0;
+  stubFebboxFileList(async () => [{ fid: 1, is_dir: 0, file_name: 'ok.mkv' }]);
+
+  globalThis.fetch = async (url, opts) => {
+    const u = String(url);
+    if (u.includes('.supabase.co') || u.includes('/rest/v1/')) {
+      return new Response('err', { status: 500 });
+    }
+    if (u.startsWith('http://127.0.0.1') || u.startsWith('http://localhost')) return realFetch(url, opts);
+    if (u.includes('/api/v1/web')) {
+      fourGetCalls++;
+      return jsonResponse({ status: 'ok', web: [{ url: 'https://www.febbox.com/share/FALLBACK1' }] });
+    }
+    return realFetch(url, opts);
+  };
+
+  const res = await getJson('/api/search?type=movie&title=X&year=2000');
+  assert.equal(res.status, 200);
+  assert.equal(res.body.list[0].id, 'FALLBACK1');
+  assert.equal(fourGetCalls, 1);
 });

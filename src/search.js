@@ -1,7 +1,8 @@
-import { normalizeTitle, normalizeYear } from './validation.js';
+import { normalizeTitle, normalizeYear, isShareKey } from './validation.js';
 
 export const DEFAULT_SEARCH_SERVICE_URL = 'https://febbox-search-searxng.onrender.com';
 export const DEFAULT_SEARCH_TIMEOUT_MS = 18000;
+export const DEFAULT_MAX_RESULTS = 5;
 
 export function buildSearchQuery(title, year) {
   const cleanTitle = normalizeTitle(title);
@@ -26,16 +27,23 @@ export function extractShareKey(rawUrl) {
   if (!url.pathname.startsWith('/share/')) return null;
 
   const key = url.pathname.slice('/share/'.length);
+  // Keep strict key validation (defense-in-depth; also normalizes what we accept).
   if (!/^[A-Za-z0-9_-]{1,128}$/.test(key)) return null;
 
   return key;
 }
 
-export async function findShareKey({
+/**
+ * Query 4get and return up to `maxResults` candidate share keys extracted from
+ * the first `maxResults` web results. Preserves result order, dedupes keys,
+ * ignores invalid/malformed/unrelated URLs.
+ */
+export async function search4getCandidates({
   title,
   year,
   serviceUrl = DEFAULT_SEARCH_SERVICE_URL,
-  timeoutMs = DEFAULT_SEARCH_TIMEOUT_MS
+  timeoutMs = DEFAULT_SEARCH_TIMEOUT_MS,
+  maxResults = DEFAULT_MAX_RESULTS
 }) {
   const endpoint = new URL(String(serviceUrl).replace(/\/+$/, '') + '/api/v1/web');
   endpoint.searchParams.set('s', buildSearchQuery(title, year));
@@ -75,22 +83,42 @@ export async function findShareKey({
     throw error;
   }
 
-  if (!data.web.length) {
+  const seen = new Set();
+  const candidates = [];
+  const limit = Math.max(1, Math.min(Number(maxResults) || DEFAULT_MAX_RESULTS, 20));
+  for (const item of data.web.slice(0, limit)) {
+    const key = extractShareKey(item && item.url);
+    if (!key) continue;
+    if (!isShareKey(key)) continue;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    candidates.push({
+      shareKey: key,
+      resultTitle: item && item.title ? String(item.title) : ''
+    });
+  }
+
+  return candidates;
+}
+
+/**
+ * Backward-compatible helper: returns the first valid FebBox share key from 4get.
+ * (Now inspects up to 5 results and returns the first extracted valid key.
+ * Share validation is handled by the caller / resolveShareKey.)
+ */
+export async function findShareKey({
+  title,
+  year,
+  serviceUrl = DEFAULT_SEARCH_SERVICE_URL,
+  timeoutMs = DEFAULT_SEARCH_TIMEOUT_MS
+}) {
+  const candidates = await search4getCandidates({ title, year, serviceUrl, timeoutMs, maxResults: DEFAULT_MAX_RESULTS });
+
+  if (!candidates.length) {
     const error = new Error('No FebBox share found for this title');
     error.status = 404;
     throw error;
   }
 
-  const first = data.web[0];
-  const shareKey = extractShareKey(first && first.url);
-  if (!shareKey) {
-    const error = new Error('The first search result is not a valid FebBox share link');
-    error.status = 404;
-    throw error;
-  }
-
-  return {
-    shareKey,
-    resultTitle: first && first.title ? String(first.title) : ''
-  };
+  return candidates[0];
 }

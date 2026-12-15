@@ -7,8 +7,10 @@ import { findArabicSubtitle, fetchSubtitleFile } from './SubtitlesAPI.js';
 import {
   DEFAULT_SEARCH_SERVICE_URL,
   DEFAULT_SEARCH_TIMEOUT_MS,
-  findShareKey
+  search4getCandidates
 } from './search.js';
+import { searchSupabaseShares, isSupabaseConfigured } from './supabase.js';
+import { selectFirstValidShare, getCachedFileList } from './shareValidation.js';
 import {
   isShareKey,
   normalizeTitle,
@@ -69,20 +71,81 @@ app.get('/api/search', async (req, res) => {
   }
 
   const year = normalizeYear(req.query.year);
+  const startedAt = Date.now();
+  const deadlineMs = startedAt + searchTimeoutMs;
+
+  function remainingMs() {
+    return Math.max(0, deadlineMs - Date.now());
+  }
 
   try {
-    const found = await findShareKey({
+    // 1) Supabase first (confident DB matches). Fail open to 4get on any error.
+    if (isSupabaseConfigured()) {
+      try {
+        const db = await searchSupabaseShares({ title, year, mediaType: media.type });
+        const dbKeys = Array.isArray(db.keys) ? db.keys : [];
+        if (dbKeys.length > 0) {
+          const valid = await selectFirstValidShare(dbKeys, {
+            febboxApi: febboxAPI,
+            timeoutMs: Math.min(15000, Math.max(2000, remainingMs()))
+          });
+          if (valid) {
+            return res.json({
+              list: [
+                {
+                  id: valid.shareKey,
+                  mid: valid.shareKey,
+                  title,
+                  year: year || '',
+                  box_type: media.boxType
+                }
+              ]
+            });
+          }
+        }
+      } catch (err) {
+        // Supabase unavailable/timeout/error -> fall through to 4get.
+        console.warn('[search] supabase lookup failed, falling back to 4get:', err && err.message ? err.message : 'error');
+      }
+    }
+
+    // 2) 4get fallback: inspect first 5 results, validate each, return first valid.
+    if (remainingMs() < 1000) {
+      const err = new Error('Search timed out');
+      err.status = 504;
+      throw err;
+    }
+
+    const candidates = await search4getCandidates({
       title,
       year,
       serviceUrl: searchServiceUrl,
-      timeoutMs: searchTimeoutMs
+      timeoutMs: Math.min(searchTimeoutMs, Math.max(1000, remainingMs())),
+      maxResults: 5
     });
 
-    res.json({
+    if (!candidates.length) {
+      const error = new Error('No FebBox share found for this title');
+      error.status = 404;
+      throw error;
+    }
+
+    const valid = await selectFirstValidShare(candidates, {
+      febboxApi: febboxAPI,
+      timeoutMs: Math.min(15000, Math.max(2000, remainingMs()))
+    });
+
+    if (!valid) {
+      const error = new Error('No valid FebBox share found for this title');
+      error.status = 404;
+      throw error;
+    }
+
+    return res.json({
       list: [
         {
-          id: found.shareKey,
-          mid: found.shareKey,
+          id: valid.shareKey,
+          mid: valid.shareKey,
           title,
           year: year || '',
           box_type: media.boxType
@@ -121,7 +184,9 @@ app.get('/api/febbox/files', async (req, res) => {
   }
 
   try {
-    const files = await febboxAPI.getFileList(shareKey, parentId);
+    // Reuse validation file-list response for root lookups to avoid duplicate FebBox calls.
+    const cached = getCachedFileList(shareKey, parentId);
+    const files = cached || await febboxAPI.getFileList(shareKey, parentId);
     res.json(files);
   } catch (error) {
     sendError(res, error);
@@ -179,4 +244,5 @@ if (isDirectRun) {
   });
 }
 
+export { app, febboxAPI };
 export default app;

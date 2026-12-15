@@ -1,0 +1,135 @@
+/**
+ * Server-side Supabase lookup for matched FebBox shares.
+ *
+ * Uses Supabase REST API with a server-side key (service role preferred).
+ * Reads only from public.movies + public.febbox_shares (confident TMDB matches).
+ * Never logs or exposes credentials.
+ */
+
+import { normalizeTitleForMatch, normalizeYear } from './validation.js';
+
+const DEFAULT_TIMEOUT_MS = 8000;
+
+function getConfig() {
+  const url = process.env.SUPABASE_URL;
+  // Prefer service role key; accept SUPABASE_KEY as fallback.
+  const key = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_KEY || process.env.SUPABASE_ANON_KEY;
+  return { url, key };
+}
+
+export function isSupabaseConfigured() {
+  const { url, key } = getConfig();
+  return Boolean(url && key);
+}
+
+function timeoutMs() {
+  const v = Number(process.env.SUPABASE_TIMEOUT_MS);
+  if (Number.isFinite(v) && v >= 500) return Math.min(v, 30000);
+  return DEFAULT_TIMEOUT_MS;
+}
+
+async function restGet(path) {
+  const { url, key } = getConfig();
+  if (!url || !key) throw new Error('Supabase not configured');
+  const endpoint = `${url.replace(/\/$/, '')}${path}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs());
+  try {
+    const resp = await fetch(endpoint, {
+      method: 'GET',
+      headers: {
+        apikey: key,
+        Authorization: `Bearer ${key}`,
+        Accept: 'application/json'
+      },
+      signal: controller.signal
+    });
+    if (!resp.ok) {
+      throw new Error(`Supabase HTTP ${resp.status}`);
+    }
+    return await resp.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function normalizeMediaType(mediaType) {
+  const t = String(mediaType ?? '').trim().toLowerCase();
+  if (t === 'movie') return 'movie';
+  if (t === 'tv' || t === 'series' || t === 'show') return 'tv';
+  return null;
+}
+
+/**
+ * Search Supabase for FebBox share keys matching a title/year/type.
+ * Returns an array of candidate share keys (strings) in preference order.
+ * Returns [] on no match. Throws on hard config/HTTP errors so caller can
+ * distinguish "no match" from "supabase unavailable" if desired; caller
+ * should treat errors as fallback-to-4get.
+ */
+export async function searchSupabaseShares({ title, year, mediaType }) {
+  if (!isSupabaseConfigured()) return { configured: false, keys: [] };
+
+  const normTitle = normalizeTitleForMatch(title);
+  const cleanYear = normalizeYear(year);
+  const mt = normalizeMediaType(mediaType);
+
+  if (!normTitle) return { configured: true, keys: [] };
+
+  // Build movie query. Always filter by normalized_title and media_type when known.
+  // Year is used as a strong filter when provided.
+  const attempts = [];
+  if (cleanYear) {
+    attempts.push({ year: cleanYear, withYear: true });
+    // Fallback: some rows may lack year; try without year but only accept exact title+type.
+    attempts.push({ year: null, withYear: false });
+  } else {
+    attempts.push({ year: null, withYear: false });
+  }
+
+  const seenMovieIds = new Set();
+  const candidateKeys = [];
+  const seenKeys = new Set();
+
+  for (const attempt of attempts) {
+    const filters = [`normalized_title=eq.${encodeURIComponent(normTitle)}`];
+    if (mt) filters.push(`media_type=eq.${encodeURIComponent(mt)}`);
+    if (attempt.year) filters.push(`year=eq.${encodeURIComponent(attempt.year)}`);
+    const path = `/rest/v1/movies?select=id,tmdb_id,media_type,title,year&${filters.join('&')}&limit=10`;
+    const movies = await restGet(path);
+    if (!Array.isArray(movies) || movies.length === 0) continue;
+
+    // Ambiguity guard: if no year constraint was applied, only accept a unique match.
+    if (!attempt.withYear && movies.length > 1) {
+      continue;
+    }
+
+    for (const movie of movies) {
+      if (!movie || movie.id == null) continue;
+      // When falling back to no-year after a year was requested, only accept
+      // a movie that has no year recorded or the same year (conservative).
+      if (attempt.year == null && cleanYear && movie.year != null && String(movie.year) !== cleanYear) {
+        continue;
+      }
+      if (seenMovieIds.has(movie.id)) continue;
+      seenMovieIds.add(movie.id);
+
+      const shares = await restGet(
+        `/rest/v1/febbox_shares?select=share_key,movie_id,id&movie_id=eq.${encodeURIComponent(String(movie.id))}&order=id.asc&limit=20`
+      );
+      if (!Array.isArray(shares)) continue;
+      for (const share of shares) {
+        const key = share && typeof share.share_key === 'string' ? share.share_key.trim() : '';
+        if (!key) continue;
+        if (seenKeys.has(key)) continue;
+        seenKeys.add(key);
+        candidateKeys.push(key);
+      }
+    }
+
+    // If we got candidates from the year-filtered pass, don't loosen.
+    if (candidateKeys.length > 0) break;
+  }
+
+  return { configured: true, keys: candidateKeys };
+}
