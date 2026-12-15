@@ -5,7 +5,7 @@ import http from 'node:http';
 import app, { febboxAPI } from '../src/server.js';
 import { buildSearchQuery, extractShareKey, findShareKey, search4getCandidates } from '../src/search.js';
 import { clearValidationCache } from '../src/shareValidation.js';
-import { searchSupabaseShares } from '../src/supabase.js';
+import { formatSupabaseHttpError, readSupabaseErrorDetails, searchSupabaseShares } from '../src/supabase.js';
 import {
   isShareKey,
   normalizeTitle,
@@ -319,6 +319,148 @@ test('searchSupabaseShares respects media type (tv vs movie)', async () => {
   const res = await searchSupabaseShares({ title: 'Some Show', year: '2020', mediaType: 'tv' });
   assert.deepEqual(res.keys, []);
 });
+test('readSupabaseErrorDetails parses PostgREST JSON error body (403)', async () => {
+  const resp = new Response(JSON.stringify({
+    code: '42501',
+    message: 'permission denied for table movies',
+    details: null,
+    hint: null
+  }), { status: 403, headers: { 'content-type': 'application/json' } });
+
+  const details = await readSupabaseErrorDetails(resp);
+  assert.deepEqual(details, {
+    status: 403,
+    code: '42501',
+    message: 'permission denied for table movies',
+    details: null,
+    hint: null,
+    raw: null
+  });
+  assert.equal(
+    formatSupabaseHttpError(details),
+    'Supabase HTTP 403; code=42501; message=permission denied for table movies'
+  );
+});
+
+test('searchSupabaseShares surfaces HTTP 403 PostgREST details (no secrets)', async () => {
+  process.env.SUPABASE_URL = 'https://test.supabase.co';
+  process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-secret-key';
+  mockSupabaseFetch((url) => {
+    if (url.pathname === '/rest/v1/movies') {
+      return jsonResponse({
+        code: '42501',
+        message: 'permission denied for table movies',
+        details: null,
+        hint: 'Check RLS policies'
+      }, 403);
+    }
+    return jsonResponse([]);
+  });
+
+  await assert.rejects(
+    () => searchSupabaseShares({ title: 'Real Steel', year: '2011', mediaType: 'movie' }),
+    (error) => {
+      assert.equal(error.status, 403);
+      assert.equal(error.supabase.code, '42501');
+      assert.equal(error.supabase.message, 'permission denied for table movies');
+      assert.equal(error.supabase.hint, 'Check RLS policies');
+      assert.match(error.message, /Supabase HTTP 403/);
+      assert.match(error.message, /code=42501/);
+      assert.match(error.message, /permission denied for table movies/);
+      assert.match(error.message, /hint=Check RLS policies/);
+      assert.doesNotMatch(error.message, /test-secret-key/);
+      assert.doesNotMatch(error.message, /Bearer/);
+      return true;
+    }
+  );
+});
+
+test('searchSupabaseShares surfaces HTTP 401 auth details', async () => {
+  process.env.SUPABASE_URL = 'https://test.supabase.co';
+  process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-secret-key';
+  mockSupabaseFetch((url) => {
+    if (url.pathname === '/rest/v1/movies') {
+      return jsonResponse({ message: 'Invalid API key', hint: 'Double check your Supabase `anon` or `service_role` API key.' }, 401);
+    }
+    return jsonResponse([]);
+  });
+
+  await assert.rejects(
+    () => searchSupabaseShares({ title: 'Real Steel', year: '2011', mediaType: 'movie' }),
+    (error) => {
+      assert.equal(error.status, 401);
+      assert.match(error.message, /Supabase HTTP 401/);
+      assert.match(error.message, /Invalid API key/);
+      assert.doesNotMatch(error.message, /test-secret-key/);
+      return true;
+    }
+  );
+});
+
+test('searchSupabaseShares returns share keys on HTTP 200 success', async () => {
+  process.env.SUPABASE_URL = 'https://test.supabase.co';
+  process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-key';
+  mockSupabaseFetch((url) => {
+    if (url.pathname === '/rest/v1/movies') {
+      return jsonResponse([sampleMovieRow()]);
+    }
+    if (url.pathname === '/rest/v1/febbox_shares') {
+      return jsonResponse([{ share_key: 'hRXqUnLm', movie_id: 1177, id: 1176 }]);
+    }
+    return jsonResponse([], 404);
+  });
+
+  const res = await searchSupabaseShares({ title: 'Real Steel', year: '2011', mediaType: 'movie' });
+  assert.deepEqual(res, { configured: true, keys: ['hRXqUnLm'] });
+});
+
+test('GET /api/search falls back to 4get when Supabase returns HTTP 403 and logs safe details', async () => {
+  process.env.SUPABASE_URL = 'https://test.supabase.co';
+  process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-secret-key';
+  const warnings = [];
+  const originalWarn = console.warn;
+  console.warn = (...args) => warnings.push(args.map((a) => String(a)).join(' '));
+  let fourGetCalls = 0;
+
+  stubFebboxFileList(async () => [{ fid: 1, is_dir: 0, file_name: 'Movie.mp4' }]);
+
+  try {
+    globalThis.fetch = async (url, opts) => {
+      const u = String(url);
+      if (u.includes('.supabase.co') || u.includes('/rest/v1/')) {
+        return jsonResponse({
+          code: '42501',
+          message: 'permission denied for table movies',
+          details: null,
+          hint: null
+        }, 403);
+      }
+      if (u.startsWith('http://127.0.0.1') || u.startsWith('http://localhost')) return realFetch(url, opts);
+      if (u.includes('/api/v1/web')) {
+        fourGetCalls++;
+        return jsonResponse({ status: 'ok', web: [{ url: 'https://www.febbox.com/share/FALLBACK1' }] });
+      }
+      return realFetch(url, opts);
+    };
+
+    const { status, body } = await getJson('/api/search?type=movie&title=Real%20Steel&year=2011');
+    assert.equal(status, 200);
+    assert.equal(body.list[0].id, 'FALLBACK1');
+    assert.equal(body.list[0].mid, 'FALLBACK1');
+    assert.equal(fourGetCalls, 1);
+
+    const joined = warnings.join('\n');
+    assert.match(joined, /\[search\] supabase lookup failed, falling back to 4get:/);
+    assert.match(joined, /Supabase HTTP 403/);
+    assert.match(joined, /code=42501/);
+    assert.match(joined, /permission denied for table movies/);
+    assert.doesNotMatch(joined, /test-secret-key/);
+    assert.doesNotMatch(joined, /Bearer /);
+  } finally {
+    console.warn = originalWarn;
+  }
+});
+
 
 // --- /api/search route integration (Supabase + 4get + FebBox validation) ---
 

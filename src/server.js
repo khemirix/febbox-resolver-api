@@ -105,7 +105,10 @@ app.get('/api/search', async (req, res) => {
         }
       } catch (err) {
         // Supabase unavailable/timeout/error -> fall through to 4get.
-        console.warn('[search] supabase lookup failed, falling back to 4get:', err && err.message ? err.message : 'error');
+        // Log only safe diagnostic fields (status/code/message/hint/details) from Supabase response.
+        // Never log API keys, Authorization headers, or secret values.
+        const message = err && err.message ? String(err.message) : 'error';
+        console.warn('[search] supabase lookup failed, falling back to 4get:', message);
       }
     }
 

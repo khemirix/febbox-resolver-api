@@ -28,6 +28,60 @@ function timeoutMs() {
   return DEFAULT_TIMEOUT_MS;
 }
 
+function safeErrorField(value, maxLen = 300) {
+  if (value === undefined || value === null) return null;
+  let text;
+  if (typeof value === 'string') text = value;
+  else {
+    try { text = JSON.stringify(value); } catch { text = String(value); }
+  }
+  text = text.replace(/[\r\n\t]+/g, ' ').trim();
+  if (!text) return null;
+  if (text.length > maxLen) return text.slice(0, maxLen) + '...';
+  return text;
+}
+
+export async function readSupabaseErrorDetails(resp) {
+  const status = resp && typeof resp.status === 'number' ? resp.status : 0;
+  let rawText = '';
+  try {
+    rawText = await resp.text();
+  } catch {
+    rawText = '';
+  }
+
+  let parsed = null;
+  if (rawText) {
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      parsed = null;
+    }
+  }
+
+  const body = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  return {
+    status,
+    code: safeErrorField(body ? body.code : null, 80),
+    message: safeErrorField(body ? body.message : null),
+    hint: safeErrorField(body ? body.hint : null),
+    details: safeErrorField(body ? body.details : null),
+    raw: body ? null : safeErrorField(rawText, 200)
+  };
+}
+
+export function formatSupabaseHttpError(details) {
+  const d = details && typeof details === 'object' ? details : {};
+  const status = typeof d.status === 'number' ? d.status : 0;
+  const parts = [`Supabase HTTP ${status}`];
+  if (d.code) parts.push(`code=${d.code}`);
+  if (d.message) parts.push(`message=${d.message}`);
+  if (d.hint) parts.push(`hint=${d.hint}`);
+  if (d.details) parts.push(`details=${d.details}`);
+  if (!d.code && !d.message && !d.hint && !d.details && d.raw) parts.push(`body=${d.raw}`);
+  return parts.join('; ');
+}
+
 async function restGet(path) {
   const { url, key } = getConfig();
   if (!url || !key) throw new Error('Supabase not configured');
@@ -45,7 +99,11 @@ async function restGet(path) {
       signal: controller.signal
     });
     if (!resp.ok) {
-      throw new Error(`Supabase HTTP ${resp.status}`);
+      const errorDetails = await readSupabaseErrorDetails(resp);
+      const error = new Error(formatSupabaseHttpError(errorDetails));
+      error.status = errorDetails.status;
+      error.supabase = errorDetails;
+      throw error;
     }
     return await resp.json();
   } finally {
