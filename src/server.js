@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import FebboxAPI, { FEBBOX_AUTH_CONFIGURED } from './FebBoxApi.js';
-import { findArabicSubtitle, fetchSubtitleFile } from './SubtitlesAPI.js';
+import { searchSubtitles, findArabicSubtitle, fetchSubtitleFile } from './SubtitlesAPI.js';
 import {
   DEFAULT_SEARCH_SERVICE_URL,
   DEFAULT_SEARCH_TIMEOUT_MS,
@@ -355,11 +355,48 @@ app.get('/api/febbox/links', async (req, res) => {
 });
 
 app.get('/api/subtitles/search', async (req, res) => {
-  const { imdb, type, season, episode } = req.query;
+  const { imdb, type, season, episode, fid, shareKey, provider } = req.query;
+  const requestedProvider = String(provider || 'auto').trim().toLowerCase();
+  const safeProvider = requestedProvider === 'mysubs' || requestedProvider === 'subtitles-website'
+    ? requestedProvider
+    : 'auto';
+  const startedAt = Date.now();
   try {
-    const subtitle = await findArabicSubtitle({ imdbId: imdb, type, season, episode });
-    res.json({ subtitle });
+    const data = await searchSubtitles({
+      imdbId: imdb,
+      type,
+      season,
+      episode,
+      fid,
+      shareKey,
+      provider: safeProvider
+    });
+    // Backward-compatible: keep `subtitle` (first/best result) while adding
+    // the full multilingual payload the KTV client needs.
+    logEvent('info', 'subtitles_search', {
+      requestId: req.requestId,
+      provider: safeProvider,
+      imdbPresent: /^tt\d+$/.test(String(imdb || '')),
+      type: type === 'series' || type === 'tv' ? 'series' : 'movie',
+      hasSeasonEpisode: !!(season && episode),
+      fidPresent: Number.isFinite(Number(fid)) && Number(fid) > 0,
+      resultCount: Array.isArray(data.results) ? data.results.length : 0,
+      languageCount: Array.isArray(data.languages) ? data.languages.length : 0,
+      errorCount: Array.isArray(data.errors) ? data.errors.length : 0,
+      durationMs: Date.now() - startedAt
+    });
+    res.json({
+      subtitle: data.subtitle || null,
+      results: Array.isArray(data.results) ? data.results : [],
+      languages: Array.isArray(data.languages) ? data.languages : [],
+      errors: Array.isArray(data.errors) ? data.errors : []
+    });
   } catch (error) {
+    logEvent('warn', 'subtitles_search_error', {
+      requestId: req.requestId,
+      message: safeErrorMessage(error),
+      durationMs: Date.now() - startedAt
+    });
     sendError(res, error);
   }
 });

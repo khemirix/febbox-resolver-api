@@ -3,6 +3,10 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import http from 'node:http';
 import app, { febboxAPI } from '../src/server.js';
+import {
+  normalizeLang, normalizeResult, dedupeResults, languagesFromResults,
+  episodeMatch, parseFebboxCatalog, srtToVtt, isAllowedSubtitleDownloadUrl, searchSubtitles
+} from '../src/SubtitlesAPI.js';
 import { buildSearchQuery, extractShareKey, findShareKey, search4getCandidates } from '../src/search.js';
 import { clearValidationCache } from '../src/shareValidation.js';
 import { buildSupabaseAuthHeaders, formatSupabaseHttpError, isSupabaseSecretApiKey, readSupabaseErrorDetails, searchSupabaseShares } from '../src/supabase.js';
@@ -1119,4 +1123,281 @@ test('GET /api/search: Supabase HTTP error falls back to 4get (no 500)', async (
   assert.equal(res.status, 200);
   assert.equal(res.body.list[0].id, 'FALLBACK1');
   assert.equal(fourGetCalls, 1);
+});
+
+
+// ---------------- Subtitles: multilingual discovery ----------------
+test('normalizeLang handles common and unknown-but-valid codes', () => {
+  assert.deepEqual(normalizeLang('ar'), { code: 'ar', name: 'Arabic' });
+  assert.equal(normalizeLang('pt-BR').code, 'pt-br');
+  assert.equal(normalizeLang('in').code, 'id');
+  assert.equal(normalizeLang('kr').code, 'ko');
+  assert.equal(normalizeLang('zu').code, 'zu');
+  assert.equal(normalizeLang('not a code'), null);
+  assert.equal(normalizeLang({ code: 'de', name: 'German', nativeName: 'Deutsch' }).nativeName, 'Deutsch');
+});
+
+test('normalizeResult requires provider, language and allowed https URL', () => {
+  const ok = normalizeResult({
+    id: '1', provider: 'mysubs', lang: 'fr', languageName: 'French',
+    name: 'Film.FR.srt', format: 'srt',
+    directUrl: 'https://www.mysubs.org/s/1.vtt'
+  });
+  assert.ok(ok);
+  assert.equal(ok.lang, 'fr');
+  assert.equal(ok.format, 'vtt');
+  assert.ok(ok.url.startsWith('/api/subtitles/file?url='));
+  assert.equal(normalizeResult({ provider: 'mysubs', lang: 'fr', directUrl: 'http://evil.example/x.srt' }), null);
+  assert.equal(normalizeResult({ provider: 'mysubs', lang: 'fr', directUrl: 'https://localhost/x.srt' }), null);
+  assert.equal(normalizeResult({ provider: '', lang: 'fr', directUrl: 'https://www.mysubs.org/s/1.vtt' }), null);
+});
+
+test('languages derive only from valid results with counts', () => {
+  const results = [
+    normalizeResult({ id: 'a', provider: 'mysubs', lang: 'ar', directUrl: 'https://www.mysubs.org/s/a.srt' }),
+    normalizeResult({ id: 'b', provider: 'subtitles-website', lang: 'fr', directUrl: 'https://subtitles.website/strapi/uploads/b.srt' }),
+    normalizeResult({ id: 'c', provider: 'mysubs', lang: 'fr', directUrl: 'https://www.mysubs.org/s/c.srt' }),
+    normalizeResult({ id: 'd', provider: 'subtitles-website', lang: 'zu', directUrl: 'https://subtitles.website/strapi/uploads/d.srt' })
+  ].filter(Boolean);
+  const langs = languagesFromResults(results, [{ code: 'en', name: 'English' }]);
+  const byCode = Object.fromEntries(langs.map((l) => [l.code, l]));
+  assert.equal(byCode.fr.count, 2);
+  assert.equal(byCode.ar.count, 1);
+  assert.equal(byCode.zu.count, 1);
+  assert.equal(byCode.en, undefined, 'server languages without results are excluded');
+});
+
+test('dedupe keeps different releases and languages', () => {
+  const a = normalizeResult({ id: '1', provider: 'mysubs', lang: 'ar', name: 'A', directUrl: 'https://www.mysubs.org/s/a.srt' });
+  const b = normalizeResult({ id: '2', provider: 'mysubs', lang: 'ar', name: 'B', directUrl: 'https://www.mysubs.org/s/b.srt' });
+  const c = normalizeResult({ id: '3', provider: 'mysubs', lang: 'fr', name: 'A', directUrl: 'https://www.mysubs.org/s/a.srt' });
+  assert.equal(dedupeResults([a, a, b, c]).length, 3);
+});
+
+test('episodeMatch matches exact season/episode only', () => {
+  assert.equal(episodeMatch('Show.S02E05.720p.srt', 2, 5), true);
+  assert.equal(episodeMatch('Show.2x05.srt', 2, 5), true);
+  assert.equal(episodeMatch('Show.S02E06.720p.srt', 2, 5), false);
+  assert.equal(episodeMatch('Show.S01E05.720p.srt', 2, 5), false);
+});
+
+test('parseFebboxCatalog extracts verified data-lang language catalog', () => {
+  const langs = parseFebboxCatalog('<p class="lang" data-lang="ar">Arabic</p><p class="lang" data-lang="fr">French</p>');
+  assert.deepEqual(langs.map((l) => l.code), ['ar', 'fr']);
+});
+
+test('SRT to VTT conversion and URL allowlist', () => {
+  const vtt = srtToVtt('1\n00:00:01,000 --> 00:00:02,500\nHello\n');
+  assert.ok(vtt.startsWith('WEBVTT'));
+  assert.ok(vtt.includes('00:00:01.000'));
+  assert.equal(isAllowedSubtitleDownloadUrl('https://www.mysubs.org/s/1.srt') !== null, true);
+  assert.equal(isAllowedSubtitleDownloadUrl('https://subtitles.website/strapi/uploads/x.vtt') !== null, true);
+  assert.equal(isAllowedSubtitleDownloadUrl('http://www.mysubs.org/s/1.srt'), null);
+  assert.equal(isAllowedSubtitleDownloadUrl('https://attacker.example/x.srt'), null);
+});
+
+test('searchSubtitles aggregates multilingual results and survives a failing provider', async () => {
+  const real = globalThis.fetch;
+  globalThis.fetch = async (url, opts) => {
+    const u = new URL(String(url));
+    if (u.hostname === 'www.febbox.com') {
+      return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => JSON.stringify({ code: 1, data: { html3: '<p data-lang="ar">Arabic</p><p data-lang="fr">French</p>' } }) };
+    }
+    if (u.hostname === 'www.mysubs.org') {
+      return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => JSON.stringify({ data: [
+        { id: 1, language: { code: 'ar', name: 'Arabic' }, file: { name: 'Film.ar.srt' }, urls: { vtt: 'https://www.mysubs.org/s/ar.vtt' } },
+        { id: 2, language: { code: 'fr', name: 'French' }, file: { name: 'Film.fr.srt' }, urls: { vtt: 'https://www.mysubs.org/s/fr.vtt' } }
+      ] }) };
+    }
+    if (u.hostname === 'subtitles.website') {
+      // Simulate provider failure; must not block other providers.
+      return { ok: false, status: 500, headers: { get: () => 'text/html' }, text: async () => 'boom' };
+    }
+    return real(url, opts);
+  };
+  const data = await searchSubtitles({ imdbId: 'tt0133093', type: 'movie', fid: 2611613, provider: 'auto' });
+  globalThis.fetch = real;
+  assert.ok(data.results.length >= 1);
+  const codes = data.languages.map((l) => l.code);
+  assert.ok(codes.includes('ar'));
+  assert.ok(codes.includes('fr'));
+  assert.ok(data.errors.some((e) => e.source === 'subtitles-website'));
+  assert.ok(data.results.every((r) => r.url && r.lang && r.provider));
+});
+
+test('GET /api/subtitles/search returns results/languages/errors contract', async () => {
+  const real = globalThis.fetch;
+  globalThis.fetch = async (url, opts) => {
+    const u = new URL(String(url));
+    if (u.hostname === 'www.febbox.com') return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => JSON.stringify({ code: 1, data: { html3: '<p data-lang="ar">Arabic</p>' } }) };
+    if (u.hostname === 'www.mysubs.org') return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => JSON.stringify({ data: [{ id: 1, language: { code: 'ar', name: 'Arabic' }, file: { name: 'F.srt' }, urls: { vtt: 'https://www.mysubs.org/s/1.vtt' } }] }) };
+    if (u.hostname === 'subtitles.website') return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => JSON.stringify({ data: [] }) };
+    return real(url, opts);
+  };
+  const { status, body } = await getJson('/api/subtitles/search?imdb=tt0133093&type=movie&fid=2611613');
+  globalThis.fetch = real;
+  assert.equal(status, 200);
+  assert.ok(Array.isArray(body.results));
+  assert.ok(Array.isArray(body.languages));
+  assert.ok(Array.isArray(body.errors));
+  assert.ok(body.subtitle && body.subtitle.lang === 'ar');
+  assert.equal(body.languages[0].code, 'ar');
+});
+
+test('removed keyed providers and their download hosts are not used', async () => {
+  const real = globalThis.fetch;
+  const calledHosts = [];
+  globalThis.fetch = async (url, opts) => {
+    const u = new URL(String(url));
+    calledHosts.push(u.hostname);
+    if (u.hostname === 'www.mysubs.org') {
+      return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => JSON.stringify({ data: [{ id: 1, language: { code: 'en', name: 'English' }, file: { name: 'Film.en.srt' }, urls: { vtt: 'https://www.mysubs.org/s/en.vtt' } }] }) };
+    }
+    if (u.hostname === 'subtitles.website') {
+      return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => JSON.stringify({ data: [{ id: 2, language: { code: 'fr', name: 'French' }, release: 'Film.FR', download_url: '/uploads/fr.vtt' }] }) };
+    }
+    if (u.hostname === 'www.febbox.com') {
+      return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => JSON.stringify({ code: 1, data: { html3: '' } }) };
+    }
+    throw new Error('unexpected provider host: ' + u.hostname);
+  };
+  try {
+    for (const [i, removed] of ['subdl', 'wyzie', 'opensubtitles'].entries()) {
+      const data = await searchSubtitles({ imdbId: `tt710000${i}`, type: 'movie', provider: removed });
+      assert.ok(data.results.length > 0);
+      const providers = new Set(data.results.map((r) => r.provider));
+      assert.deepEqual([...providers].sort(), ['mysubs', 'subtitles-website']);
+      const langs = Object.fromEntries(data.languages.map((l) => [l.code, l.count]));
+      assert.deepEqual(langs, { en: 1, fr: 1 });
+      assert.equal(data.errors.length, 0);
+    }
+  } finally {
+    globalThis.fetch = real;
+  }
+  assert.ok(calledHosts.every((h) => h === 'www.mysubs.org' || h === 'subtitles.website' || h === 'www.febbox.com'));
+  for (const host of ['dl.subdl.com', 'api.subdl.com', 'sub.wyzie.ru', 'api.opensubtitles.com', 's4.opensubtitles.com', 'vip-api.opensubtitles.com']) {
+    assert.equal(isAllowedSubtitleDownloadUrl(`https://${host}/x.srt`), null);
+    assert.equal(normalizeResult({ provider: 'mysubs', lang: 'en', directUrl: `https://${host}/x.srt` }), null);
+  }
+  // Removed provider names must not reach the request log.
+  const logs = [];
+  const origLog = console.log;
+  console.log = (...args) => { logs.push(args.join(' ')); };
+  globalThis.fetch = async (url, opts) => {
+    const u = new URL(String(url));
+    if (u.hostname === '127.0.0.1') return real(url, opts);
+    if (u.hostname === 'www.mysubs.org') {
+      return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => JSON.stringify({ data: [{ id: 3, language: { code: 'ar', name: 'Arabic' }, file: { name: 'F.srt' }, urls: { vtt: 'https://www.mysubs.org/s/3.vtt' } }] }) };
+    }
+    if (u.hostname === 'subtitles.website') {
+      return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => JSON.stringify({ data: [] }) };
+    }
+    return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => '{}' };
+  };
+  try {
+    const { status, body } = await getJson('/api/subtitles/search?imdb=tt7100009&type=movie&provider=subdl');
+    assert.equal(status, 200);
+    assert.ok(body.results.every((r) => r.provider === 'mysubs' || r.provider === 'subtitles-website'));
+    assert.ok(!JSON.stringify(body).includes('subdl'));
+    const searchLog = logs.map((l) => { try { return JSON.parse(l); } catch { return null; } }).find((e) => e && e.event === 'subtitles_search');
+    assert.ok(searchLog);
+    assert.equal(searchLog.provider, 'auto');
+  } finally {
+    globalThis.fetch = real;
+    console.log = origLog;
+  }
+});
+
+test('both working providers merge multilingual results with exact language counts', async () => {
+  const real = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const u = new URL(String(url));
+    if (u.hostname === 'www.mysubs.org') {
+      return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => JSON.stringify({ data: [
+        { id: 1, language: { code: 'en', name: 'English' }, file: { name: 'Film.en.srt' }, urls: { vtt: 'https://www.mysubs.org/s/en.vtt' } },
+        { id: 2, language: { code: 'ar', name: 'Arabic' }, file: { name: 'Film.ar.srt' }, urls: { vtt: 'https://www.mysubs.org/s/ar.vtt' } }
+      ] }) };
+    }
+    if (u.hostname === 'subtitles.website') {
+      return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => JSON.stringify({ data: [
+        { id: 3, language: { code: 'es', name: 'Spanish' }, release: 'Film.ES.one', download_url: '/uploads/es1.srt' },
+        { id: 4, language: { code: 'es', name: 'Spanish' }, release: 'Film.ES.two', download_url: '/uploads/es2.vtt' },
+        { id: 5, language: { code: 'fr', name: 'French' }, release: 'Film.FR', download_url: '/uploads/fr.vtt' }
+      ] }) };
+    }
+    return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => JSON.stringify({ data: [] }) };
+  };
+  try {
+    const data = await searchSubtitles({ imdbId: 'tt7200001', type: 'movie', provider: 'auto' });
+    assert.equal(data.results.length, 5);
+    assert.equal(data.errors.length, 0);
+    const langs = Object.fromEntries(data.languages.map((l) => [l.code, l.count]));
+    assert.deepEqual(langs, { en: 1, ar: 1, es: 2, fr: 1 });
+    assert.equal(data.languages.reduce((sum, l) => sum + l.count, 0), data.results.length);
+    assert.deepEqual(new Set(data.results.map((r) => r.provider)), new Set(['mysubs', 'subtitles-website']));
+  } finally {
+    globalThis.fetch = real;
+  }
+});
+
+test('a title-specific provider 404 does not drop the other working provider', async () => {
+  const real = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const u = new URL(String(url));
+    if (u.hostname === 'www.mysubs.org') {
+      return { ok: false, status: 404, headers: { get: () => 'application/json' }, text: async () => '{"error":"not found"}' };
+    }
+    if (u.hostname === 'subtitles.website') {
+      return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => JSON.stringify({ data: [
+        { id: 9, language: { code: 'de', name: 'German' }, release: 'Film.DE', download_url: '/uploads/de.vtt' }
+      ] }) };
+    }
+    return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => '{}' };
+  };
+  try {
+    const data = await searchSubtitles({ imdbId: 'tt7200002', type: 'movie', provider: 'auto' });
+    assert.equal(data.results.length, 1);
+    assert.equal(data.results[0].provider, 'subtitles-website');
+    assert.equal(data.results[0].lang, 'de');
+    assert.ok(data.errors.some((e) => e.source === 'mysubs' && e.message.includes('404')));
+    assert.ok(!JSON.stringify(data.errors).match(/subdl|wyzie|opensubtitles/i));
+  } finally {
+    globalThis.fetch = real;
+  }
+});
+
+test('subtitle file proxy converts SRT to VTT and rejects removed hosts', async () => {
+  const real = globalThis.fetch;
+  let fetchCalls = 0;
+  globalThis.fetch = async (url, opts) => {
+    const u = new URL(String(url));
+    if (u.hostname === '127.0.0.1') return real(url, opts);
+    fetchCalls++;
+    if (u.hostname === 'www.mysubs.org') {
+      return { ok: true, status: 200, headers: { get: (h) => h.toLowerCase() === 'content-type' ? 'application/x-subrip' : '' }, text: async () => '1\r\n00:00:01,000 --> 00:00:02,500\r\nHello <i>world</i>\r\n' };
+    }
+    throw new Error('unexpected download host: ' + u.hostname);
+  };
+  try {
+    const res = await fetch(base + '/api/subtitles/file?url=' + encodeURIComponent('https://www.mysubs.org/s/test.srt'));
+    const body = await res.text();
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('content-type'), 'text/vtt; charset=utf-8');
+    assert.match(res.headers.get('cache-control') || '', /max-age=86400/);
+    assert.ok(body.startsWith('WEBVTT'));
+    assert.ok(body.includes('00:00:01.000 --> 00:00:02.500'));
+    assert.ok(body.includes('Hello <i>world</i>'));
+    assert.ok(!body.includes('00:00:01,000'));
+    assert.equal(fetchCalls, 1);
+
+    for (const host of ['dl.subdl.com', 'sub.wyzie.ru', 'api.opensubtitles.com']) {
+      const bad = await fetch(base + '/api/subtitles/file?url=' + encodeURIComponent(`https://${host}/x.srt`));
+      assert.equal(bad.status, 400);
+      const json = await bad.json();
+      assert.equal(json.error, 'Invalid subtitle URL');
+    }
+    assert.equal(fetchCalls, 1, 'rejected URLs must not trigger an outbound fetch');
+  } finally {
+    globalThis.fetch = real;
+  }
 });
