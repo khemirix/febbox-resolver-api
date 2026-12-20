@@ -1,3 +1,5 @@
+import { createFebboxSubtitleProvider, isAllowedFebboxSubtitleUrl } from './FebboxSubtitles.js';
+
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36';
 const MYSUBS_BASE = 'https://www.mysubs.org/api/v1';
 const SW_BASE = 'https://subtitles.website/strapi';
@@ -6,7 +8,29 @@ const CACHE_TTL_MS = 10 * 60 * 1000;
 const EMPTY_CACHE_TTL_MS = 60 * 1000;
 const cache = new Map();
 
-const PROVIDERS = ['mysubs', 'subtitles-website'];
+const PROVIDERS = ['febbox', 'mysubs', 'subtitles-website'];
+
+let febboxProvider = createFebboxSubtitleProvider();
+let fetchImpl = (...args) => globalThis.fetch(...args);
+
+export function __clearSubtitleCachesForTests() {
+  cache.clear();
+}
+
+export function configureSubtitleService({ febboxCookie, fetchImpl: injectedFetch, febboxProvider: injected } = {}) {
+  fetchImpl = typeof injectedFetch === 'function' ? injectedFetch : ((...args) => globalThis.fetch(...args));
+  if (injected) {
+    febboxProvider = injected;
+    return febboxProvider;
+  }
+  // Preserve existing auth mechanism: cookie comes from existing FebBoxApi/session flow.
+  febboxProvider = createFebboxSubtitleProvider({ cookie: febboxCookie, fetchImpl });
+  return febboxProvider;
+}
+
+export function getFebboxSubtitleProvider() {
+  return febboxProvider;
+}
 
 function now() { return Date.now(); }
 
@@ -192,8 +216,8 @@ function languagesFromResults(results, catalog = []) {
   return Array.from(map.values()).filter((l) => l.count > 0).sort((a, b) => (b.count - a.count) || a.name.localeCompare(b.name));
 }
 
-async function fetchJson(url, { headers = {}, timeoutMs = FETCH_TIMEOUT_MS } = {}) {
-  const res = await fetch(url, {
+async function fetchJson(url, { headers = {}, timeoutMs = FETCH_TIMEOUT_MS, fetchImpl: f = fetchImpl } = {}) {
+  const res = await f(url, {
     headers: { 'User-Agent': UA, Accept: 'application/json', ...headers },
     signal: AbortSignal.timeout(timeoutMs)
   });
@@ -209,8 +233,8 @@ async function fetchJson(url, { headers = {}, timeoutMs = FETCH_TIMEOUT_MS } = {
   return data == null ? {} : data;
 }
 
-async function fetchText(url, { headers = {}, timeoutMs = FETCH_TIMEOUT_MS } = {}) {
-  const res = await fetch(url, {
+async function fetchText(url, { headers = {}, timeoutMs = FETCH_TIMEOUT_MS, fetchImpl: f = fetchImpl } = {}) {
+  const res = await f(url, {
     headers: { 'User-Agent': UA, Accept: '*/*', ...headers },
     signal: AbortSignal.timeout(timeoutMs)
   });
@@ -244,17 +268,19 @@ function parseFebboxCatalog(html) {
 }
 
 export async function fetchFebboxSubtitleCatalog({ fid, shareKey, cookie } = {}) {
+  // Kept for compatibility/diagnostics only. This is NOT a real subtitle source.
   if (!Number.isFinite(Number(fid)) || Number(fid) <= 0) {
     return { source: 'febbox', available: false, languages: [], error: null };
   }
   const fidNum = Math.trunc(Number(fid));
   const base = 'https://www.febbox.com/console/opensubtitles?fid=' + encodeURIComponent(String(fidNum));
-  const auth = cookie || process.env.FEBBOX_COOKIE || '';
+  // Use existing FebBox session mechanism (passed in by server from FebBoxApi), not env.
+  const auth = String(cookie || '').trim();
   const headers = {
     'x-requested-with': 'XMLHttpRequest',
     'User-Agent': UA,
     Accept: 'application/json, text/plain, */*',
-    ...(auth ? { cookie: String(auth).startsWith('ui=') ? String(auth) : `ui=${auth}` } : {}),
+    ...(auth ? { cookie: auth.startsWith('ui=') ? auth : `ui=${auth}` } : {}),
     ...(shareKey ? { referer: `https://www.febbox.com/share/${encodeURIComponent(String(shareKey))}` } : {})
   };
   try {
@@ -283,7 +309,7 @@ async function searchMySubs({ imdbId, isSeries, season, episode }) {
   }
 
   const items = [];
-  const json = await fetchJson(url.toString());
+  const json = await fetchJson(url.toString(), { fetchImpl });
   const arr = Array.isArray(json.data) ? json.data : [];
   for (const it of arr) items.push(it);
 
@@ -329,7 +355,7 @@ async function searchSubtitlesWebsite({ imdbId, isSeries, season, episode }) {
     url.searchParams.set('episode', String(episode));
   }
   const items = [];
-  const json = await fetchJson(url.toString());
+  const json = await fetchJson(url.toString(), { fetchImpl });
   const arr = Array.isArray(json.data) ? json.data : (Array.isArray(json.subtitles) ? json.subtitles : []);
   for (const it of arr) items.push(it);
 
@@ -414,6 +440,34 @@ function pickProviders(requested) {
   return PROVIDERS.slice();
 }
 
+function normalizeFebboxResult(raw, shareKey) {
+  if (!raw || typeof raw !== 'object') return null;
+  const fid = String(raw.fid || '').trim();
+  const sid = String(raw.sid || '').trim();
+  if (!/^\d+$/.test(fid) || !/^\d+$/.test(sid)) return null;
+  const lang = normalizeLang(raw.lang || raw.language || raw, raw.languageName || raw.langName);
+  if (!lang) return null;
+  const format = String(raw.format || raw.ext || 'srt').toLowerCase() === 'vtt' ? 'vtt' : 'srt';
+  // Expose a safe server-mediated download URL (no cookie, no arbitrary URL fetch).
+  const params = new URLSearchParams({ provider: 'febbox', fid, sid });
+  const sk = cleanText(shareKey || '', 120);
+  if (sk) params.set('shareKey', sk);
+  const url = `/api/subtitles/file?${params.toString()}`;
+  return {
+    id: cleanText(raw.id || `febbox-${fid}-${sid}`, 120),
+    provider: 'febbox',
+    lang: lang.code,
+    languageName: cleanText(raw.languageName || lang.name || lang.code.toUpperCase(), 80),
+    name: safeName(raw.name || `${lang.name} subtitle`),
+    format,
+    ext: format,
+    url,
+    fid,
+    sid,
+    originalFormat: format
+  };
+}
+
 export async function searchSubtitles({ imdbId, type, season, episode, fid, shareKey, provider } = {}) {
   if (!/^tt\d+$/.test(String(imdbId || ''))) {
     return { results: [], languages: [], errors: [{ source: 'input', message: 'Invalid imdb id' }], subtitle: null };
@@ -427,47 +481,82 @@ export async function searchSubtitles({ imdbId, type, season, episode, fid, shar
 
   const providers = pickProviders(provider);
   const cacheProvider = providers.length === 1 ? providers[0] : 'auto';
+  const fidNorm = Number.isFinite(Number(fid)) && Number(fid) > 0 ? String(Math.trunc(Number(fid))) : '';
   const cacheKey = JSON.stringify({
-    v: 2,
+    v: 3,
     imdbId, type: isSeries ? 'series' : 'movie',
     s: isSeries ? s : '',
     e: isSeries ? e : '',
-    fid: Number.isFinite(Number(fid)) && Number(fid) > 0 ? Math.trunc(Number(fid)) : '',
+    fid: fidNorm,
+    shareKey: cleanText(shareKey || '', 120),
     provider: cacheProvider
   });
   const cached = cacheGet(cacheKey);
   if (cached) return cached;
 
   const errors = [];
-  let febboxCatalog = { source: 'febbox', available: false, languages: [], error: null };
-  try {
-    febboxCatalog = await withTimeout(fetchFebboxSubtitleCatalog({ fid, shareKey }), FETCH_TIMEOUT_MS, 'febbox');
-    if (febboxCatalog.error) errors.push({ source: 'febbox', message: febboxCatalog.error });
-  } catch (err) {
-    errors.push({ source: 'febbox', message: safeErrorMessage(err) });
-  }
-
-  const signalLangs = Array.isArray(febboxCatalog.languages) ? febboxCatalog.languages : [];
-  const ctx = { imdbId, isSeries, season: s, episode: e, signalLangs };
-
-  const settled = await Promise.all(providers.map((name) => runProvider(name, ctx)));
-
   let results = [];
-  for (const r of settled) {
-    if (r.status === 'error' && r.error) errors.push({ source: r.name, message: r.error });
-    if (r.status === 'skipped' && r.skipped && r.skipped !== 'unknown') {
-      errors.push({ source: r.name, message: r.skipped });
+  let febboxMeta = { available: false, resultCount: 0, authError: false };
+
+  // 1) FebBox first (real provider). Only when fid+shareKey available.
+  if (providers.includes('febbox')) {
+    if (fidNorm && cleanText(shareKey || '', 120)) {
+      try {
+        const fb = await withTimeout(
+          febboxProvider.search({ fid: fidNorm, shareKey: cleanText(shareKey || '', 120), imdbId, type: isSeries ? 'series' : 'movie', season: s, episode: e }),
+          FETCH_TIMEOUT_MS,
+          'febbox'
+        );
+        const fbResults = Array.isArray(fb && fb.results) ? fb.results : [];
+        // Verify SID-only candidates by fetching real subtitle content (bounded). Never expose unverified entries.
+        const verified = [];
+        for (const r of fbResults) {
+          if (r && r.url) { verified.push(r); continue; }
+          if (!r || !r.sid) continue;
+          try {
+            const content = await withTimeout(
+              febboxProvider.getContent({ fid: r.fid, sid: r.sid, shareKey: cleanText(shareKey || '', 120), url: '' }),
+              FETCH_TIMEOUT_MS,
+              'febbox-subtitle'
+            );
+            if (content && content.text) verified.push(r);
+          } catch {
+            // unverifiable/invalid -> skip
+          }
+        }
+        const normalizedFb = verified.map((r) => normalizeFebboxResult(r, cleanText(shareKey || '', 120))).filter(Boolean);
+        if (normalizedFb.length > 0) {
+          results = results.concat(normalizedFb);
+          febboxMeta = { available: true, resultCount: normalizedFb.length, authError: false };
+        } else {
+          febboxMeta = { available: false, resultCount: 0, authError: !!(fb && fb.authError) };
+          if (fb && fb.error) errors.push({ source: 'febbox', message: cleanText(fb.error, 200) });
+        }
+      } catch (err) {
+        errors.push({ source: 'febbox', message: safeErrorMessage(err) });
+      }
+    } else {
+      // No fid/shareKey: cannot discover real FebBox subtitles; skip silently.
+      febboxMeta = { available: false, resultCount: 0, authError: false, skipped: true };
     }
-    if (Array.isArray(r.results) && r.results.length) results = results.concat(r.results);
   }
 
-  // Provider handlers already return normalized results with a proxied `url`.
-  // Re-normalizing here would reject those relative proxy URLs, so just dedupe.
-  const normalized = dedupeResults(results.filter(Boolean));
+  // 2) External providers (always attempted unless a single-provider non-febbox was requested).
+  const externalProviders = providers.filter((p) => p !== 'febbox');
+  if (externalProviders.length > 0) {
+    const ctx = { imdbId, isSeries, season: s, episode: e, signalLangs: [] };
+    const settled = await Promise.all(externalProviders.map((name) => runProvider(name, ctx)));
+    for (const r of settled) {
+      if (r.status === 'error' && r.error) errors.push({ source: r.name, message: r.error });
+      if (r.status === 'skipped' && r.skipped && r.skipped !== 'unknown') {
+        errors.push({ source: r.name, message: r.skipped });
+      }
+      if (Array.isArray(r.results) && r.results.length) results = results.concat(r.results);
+    }
+  }
 
-  // Languages are derived exclusively from real, valid subtitle results. The
-  // FebBox catalog is only a diagnostic signal, never an allowlist, so no
-  // subtitle is dropped just because FebBox did not list its language.
+  // FebBox results are already normalized; external are normalized by handlers.
+  const normalized = dedupeResults(results.filter(Boolean));
   const languages = languagesFromResults(normalized, []);
 
   const value = {
@@ -476,14 +565,10 @@ export async function searchSubtitles({ imdbId, type, season, episode, fid, shar
     errors,
     subtitle: normalized[0] || null,
     meta: {
-      febbox: {
-        catalogAvailable: !!febboxCatalog.available,
-        catalogLanguageCount: signalLangs.length
-      }
+      febbox: febboxMeta
     }
   };
 
-  // Cache: successful non-empty longer; empty/error-prone short.
   const ttl = normalized.length > 0 ? CACHE_TTL_MS : EMPTY_CACHE_TTL_MS;
   cacheSet(cacheKey, value, ttl);
   return value;
@@ -517,26 +602,66 @@ function isAllowedSubtitleDownloadUrl(raw) {
   return u;
 }
 
-export async function fetchSubtitleFile(directUrl) {
+export async function fetchSubtitleFile(source) {
+  // New safe path: FebBox subtitle by fid+sid (server-mediated, no arbitrary URL).
+  if (source && typeof source === 'object' && String(source.provider || '').toLowerCase() === 'febbox') {
+    const fid = source.fid;
+    const sid = source.sid;
+    const shareKey = source.shareKey;
+    const url = source.url;
+    const out = await febboxProvider.getContent({ fid, sid, shareKey, url });
+    return { vtt: out.text, contentType: 'text/vtt; charset=utf-8', sourceFormat: out.sourceFormat || 'srt' };
+  }
+
+  const directUrl = typeof source === 'string' ? source : (source && source.url);
   const safeUrl = isAllowedSubtitleDownloadUrl(directUrl);
   if (!safeUrl) {
     const err = new Error('Invalid subtitle URL');
     err.status = 400;
     throw err;
   }
-  const res = await fetch(safeUrl, {
+  const res = await fetchImpl(safeUrl, {
     headers: { 'User-Agent': UA, Accept: 'text/vtt,text/plain,*/*' },
-    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS)
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    redirect: 'manual'
   });
+  if (res.status >= 300 && res.status < 400) {
+    const err = new Error('Subtitle redirect not allowed');
+    err.status = 502;
+    throw err;
+  }
   if (!res.ok) {
     const err = new Error('Subtitle file unavailable');
     err.status = 502;
     throw err;
   }
-  const text = await res.text();
+  let text = '';
+  if (typeof res.arrayBuffer === 'function') {
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length > 2_000_000) {
+      const err = new Error('Subtitle file too large');
+      err.status = 502;
+      throw err;
+    }
+    text = buf.toString('utf8');
+  } else {
+    text = String(await res.text());
+    if (Buffer.byteLength(text, 'utf8') > 2_000_000) {
+      const err = new Error('Subtitle file too large');
+      err.status = 502;
+      throw err;
+    }
+  }
+  text = text.replace(/^\uFEFF/, '');
   const contentType = (res.headers && res.headers.get ? (res.headers.get('content-type') || '') : '').toLowerCase();
-  const looksVtt = /^WEBVTT/i.test(String(text || '').trim()) || /\.vtt(\?|$)/i.test(safeUrl) || contentType.includes('text/vtt');
-  return looksVtt && /^WEBVTT/i.test(String(text || '').trim()) ? String(text) : srtToVtt(text);
+  if (contentType.includes('text/html') || text.trim().startsWith('<!DOCTYPE html') || text.trim().startsWith('<html')) {
+    const err = new Error('Downloaded content is not a subtitle file');
+    err.status = 502;
+    throw err;
+  }
+  const looksVtt = /^WEBVTT/i.test(text.trim()) || /\.vtt(\?|$)/i.test(safeUrl) || contentType.includes('text/vtt');
+  const vtt = looksVtt && /^WEBVTT/i.test(text.trim()) ? text : srtToVtt(text);
+  return { vtt, contentType: 'text/vtt; charset=utf-8' };
 }
 
 export { normalizeLang, normalizeResult, dedupeResults, languagesFromResults, episodeMatch, parseFebboxCatalog, srtToVtt, isAllowedSubtitleDownloadUrl };

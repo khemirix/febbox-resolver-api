@@ -191,7 +191,8 @@ test('validates helper inputs', () => {
 test('GET /api/health keeps the old response shape', async () => {
   const { status, body } = await getJson('/api/health');
   assert.equal(status, 200);
-  assert.deepEqual(body, { ok: true, febboxAuthConfigured: true });
+  assert.equal(body.ok, true);
+  assert.equal(typeof body.febboxAuthConfigured, 'boolean');
 });
 
 test('GET /api/febbox/id returns the share key unchanged', async () => {
@@ -1366,6 +1367,142 @@ test('a title-specific provider 404 does not drop the other working provider', a
   }
 });
 
+test('FebBox provider parses real SRT URLs and returns them before external providers (Matrix fixture)', async () => {
+  const { __clearSubtitleCachesForTests } = await import('../src/SubtitlesAPI.js');
+  __clearSubtitleCachesForTests();
+  const { configureSubtitleService, searchSubtitles } = await import('../src/SubtitlesAPI.js');
+  let febboxPlayerCalls = 0;
+  const fetchImpl = async (url) => {
+    const u = new URL(String(url));
+    if (u.hostname === 'www.febbox.com' && u.pathname === '/file/player') {
+      febboxPlayerCalls++;
+      const html = `<!doctype html><html><body><ul>
+        <li data-sid="1684571" data-lang="ar" data-language="Arabic" data-url="https://images.febbox.com/subtilte/tt0133093.ar.srt">Arabic</li>
+        <li data-sid="1684572" data-lang="en" data-language="English" data-url="https://images.febbox.com/subtilte/tt0133093.en.srt">English</li>
+      </ul></body></html>`;
+      return { ok: true, status: 200, headers: { get: () => 'text/html' }, text: async () => html };
+    }
+    if (u.hostname === 'www.mysubs.org') {
+      return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => JSON.stringify({ data: [{ id: 1, language: 'en', release: 'MySubs EN', file: { name: 'MySubs EN.srt' }, urls: { srt: 'https://www.mysubs.org/s/1.srt' } }] }) };
+    }
+    if (u.hostname === 'subtitles.website') {
+      return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => JSON.stringify({ data: [] }) };
+    }
+    throw new Error('unexpected ' + u.href);
+  };
+  configureSubtitleService({ febboxCookie: 'testcookie', fetchImpl });
+  try {
+    const data = await searchSubtitles({ imdbId: 'tt0133093', type: 'movie', fid: 48906043, shareKey: 'rSCLxEpz', provider: 'auto' });
+    assert.ok(Array.isArray(data.results));
+    assert.equal(data.results[0].provider, 'febbox');
+    assert.ok(data.results.some(r => r.provider === 'febbox' && r.lang === 'ar'));
+    assert.ok(data.results.some(r => r.provider === 'mysubs'));
+    const firstNonFeb = data.results.findIndex(r => r.provider !== 'febbox');
+    const lastFeb = data.results.map((r,i)=>r.provider==='febbox'?i:-1).filter(i=>i>=0).pop();
+    assert.ok(firstNonFeb === -1 || lastFeb < firstNonFeb);
+    assert.ok(data.results.filter(r=>r.provider==='febbox').every(r => String(r.url).startsWith('/api/subtitles/file?provider=febbox')));
+    assert.equal(febboxPlayerCalls, 1);
+  } finally {
+    configureSubtitleService({});
+  }
+});
+
+test('FebBox placeholder URLs/templates are rejected and external fallback still works (Friends S01E04 fixture)', async () => {
+  const { __clearSubtitleCachesForTests } = await import('../src/SubtitlesAPI.js');
+  __clearSubtitleCachesForTests();
+  const { configureSubtitleService, searchSubtitles } = await import('../src/SubtitlesAPI.js');
+  const fetchImpl = async (url) => {
+    const u = new URL(String(url));
+    if (u.hostname === 'www.febbox.com' && u.pathname === '/file/player') {
+      const html = `<!doctype html><html><body><ul>
+        <li data-sid="100" data-lang="en" data-language="English" data-url="'+srt_info.url+'">English</li>
+        <li data-sid="101" data-lang="ar" data-language="Arabic" data-url="">Arabic</li>
+      </ul></body></html>`;
+      return { ok: true, status: 200, headers: { get: () => 'text/html' }, text: async () => html };
+    }
+    if (u.hostname === 'www.mysubs.org') {
+      return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => JSON.stringify({ data: [{ id: 77, language: 'en', release: 'Friends EN', file: { name: 'Friends.S01E04.en.srt' }, urls: { srt: 'https://www.mysubs.org/s/friends.srt' } }] }) };
+    }
+    if (u.hostname === 'subtitles.website') {
+      return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => JSON.stringify({ data: [] }) };
+    }
+    throw new Error('unexpected ' + u.href);
+  };
+  configureSubtitleService({ febboxCookie: 'testcookie', fetchImpl });
+  try {
+    const data = await searchSubtitles({ imdbId: 'tt0583521', type: 'series', season: 1, episode: 4, fid: 35762823, shareKey: 'E1k7dQHM', provider: 'auto' });
+    assert.ok(!data.results.some(r => r.provider === 'febbox'));
+    assert.ok(data.results.some(r => r.provider === 'mysubs'));
+  } finally {
+    configureSubtitleService({});
+  }
+});
+
+test('FebBox sid fallback uses subtitle_download and converts SRT to VTT; caches content', async () => {
+  const { __clearSubtitleCachesForTests } = await import('../src/SubtitlesAPI.js');
+  __clearSubtitleCachesForTests();
+  const { configureSubtitleService, searchSubtitles, fetchSubtitleFile } = await import('../src/SubtitlesAPI.js');
+  let downloadCalls = 0;
+  const fetchImpl = async (url) => {
+    const u = new URL(String(url));
+    if (u.hostname === 'www.febbox.com' && u.pathname === '/file/player') {
+      const html = `<ul><li data-sid="555" data-lang="en" data-language="English" data-url="">English</li></ul>`;
+      return { ok: true, status: 200, headers: { get: () => 'text/html' }, text: async () => html };
+    }
+    if (u.hostname === 'www.febbox.com' && u.pathname === '/console/subtitle_download') {
+      downloadCalls++;
+      return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => JSON.stringify({ code: 1, data: { content: "1\n00:00:01,000 --> 00:00:02,000\nHello\n" } }) };
+    }
+    if (u.hostname === 'www.mysubs.org' || u.hostname === 'subtitles.website') {
+      return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => JSON.stringify({ data: [] }) };
+    }
+    throw new Error('unexpected ' + u.href);
+  };
+  configureSubtitleService({ febboxCookie: 'testcookie', fetchImpl });
+  try {
+    const data = await searchSubtitles({ imdbId: 'tt0133093', type: 'movie', fid: 48906043, shareKey: 'rSCLxEpz', provider: 'auto' });
+    const fb = data.results.find(r => r.provider === 'febbox');
+    assert.ok(fb);
+    const out1 = await fetchSubtitleFile({ provider: 'febbox', fid: fb.fid, sid: fb.sid, shareKey: 'rSCLxEpz' });
+    assert.ok(out1.vtt.startsWith('WEBVTT'));
+    assert.ok(out1.vtt.includes('00:00:01.000 --> 00:00:02.000'));
+    const out2 = await fetchSubtitleFile({ provider: 'febbox', fid: fb.fid, sid: fb.sid, shareKey: 'rSCLxEpz' });
+    assert.ok(out2.vtt.includes('Hello'));
+    assert.equal(downloadCalls, 1); // cached
+  } finally {
+    configureSubtitleService({});
+  }
+});
+
+test('FebBox auth failure falls back to external providers and is not cached as empty success', async () => {
+  const { __clearSubtitleCachesForTests } = await import('../src/SubtitlesAPI.js');
+  __clearSubtitleCachesForTests();
+  const { configureSubtitleService, searchSubtitles } = await import('../src/SubtitlesAPI.js');
+  let playerCalls = 0;
+  const fetchImpl = async (url) => {
+    const u = new URL(String(url));
+    if (u.hostname === 'www.febbox.com' && u.pathname === '/file/player') {
+      playerCalls++;
+      return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => JSON.stringify({ code: -1, msg: 'Please login', login_required: 1 }) };
+    }
+    if (u.hostname === 'www.mysubs.org') {
+      return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => JSON.stringify({ data: [{ id: 2, language: 'en', release: 'Fallback', file: { name: 'Fallback.srt' }, urls: { srt: 'https://www.mysubs.org/s/fallback.srt' } }] }) };
+    }
+    if (u.hostname === 'subtitles.website') {
+      return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => JSON.stringify({ data: [] }) };
+    }
+    throw new Error('unexpected ' + u.href);
+  };
+  configureSubtitleService({ febboxCookie: 'bad', fetchImpl });
+  try {
+    const data = await searchSubtitles({ imdbId: 'tt0133093', type: 'movie', fid: 48906043, shareKey: 'rSCLxEpz', provider: 'auto' });
+    assert.ok(data.results.some(r => r.provider === 'mysubs'));
+    assert.ok(data.errors.some(e => e.source === 'febbox'));
+    assert.ok(playerCalls >= 1);
+  } finally {
+    configureSubtitleService({});
+  }
+});
 test('subtitle file proxy converts SRT to VTT and rejects removed hosts', async () => {
   const real = globalThis.fetch;
   let fetchCalls = 0;

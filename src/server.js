@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import FebboxAPI, { FEBBOX_AUTH_CONFIGURED } from './FebBoxApi.js';
-import { searchSubtitles, findArabicSubtitle, fetchSubtitleFile } from './SubtitlesAPI.js';
+import { searchSubtitles, findArabicSubtitle, fetchSubtitleFile, configureSubtitleService } from './SubtitlesAPI.js';
 import {
   DEFAULT_SEARCH_SERVICE_URL,
   DEFAULT_SEARCH_TIMEOUT_MS,
@@ -23,6 +23,8 @@ import {
 
 const app = express();
 const febboxAPI = new FebboxAPI();
+// Reuse the existing FebBox auth mechanism (already initialized inside FebBoxApi).
+configureSubtitleService({ febboxCookie: febboxAPI.headers && febboxAPI.headers.cookie });
 
 const port = Number(process.env.PORT) || 3000;
 const searchServiceUrl = process.env.SEARCH_SERVICE_URL || DEFAULT_SEARCH_SERVICE_URL;
@@ -357,7 +359,7 @@ app.get('/api/febbox/links', async (req, res) => {
 app.get('/api/subtitles/search', async (req, res) => {
   const { imdb, type, season, episode, fid, shareKey, provider } = req.query;
   const requestedProvider = String(provider || 'auto').trim().toLowerCase();
-  const safeProvider = requestedProvider === 'mysubs' || requestedProvider === 'subtitles-website'
+  const safeProvider = (requestedProvider === 'mysubs' || requestedProvider === 'subtitles-website' || requestedProvider === 'febbox')
     ? requestedProvider
     : 'auto';
   const startedAt = Date.now();
@@ -403,10 +405,29 @@ app.get('/api/subtitles/search', async (req, res) => {
 
 app.get('/api/subtitles/file', async (req, res) => {
   try {
-    const vtt = await fetchSubtitleFile(req.query.url);
-    res.set('Content-Type', 'text/vtt; charset=utf-8');
+    const provider = String(req.query.provider || '').trim().toLowerCase();
+    // FebBox: server-mediated by fid+sid only. Never accept arbitrary FebBox URLs or cookies.
+    if (provider === 'febbox') {
+      const fid = req.query.fid ? Number(req.query.fid) : undefined;
+      const sid = req.query.sid ? Number(req.query.sid) : undefined;
+      const shareKey = req.query.shareKey ? String(req.query.shareKey).trim() : undefined;
+      if (!Number.isFinite(fid) || fid <= 0 || !Number.isFinite(sid) || sid <= 0) {
+        return res.status(400).json({ error: 'Invalid subtitle request' });
+      }
+      const out = await fetchSubtitleFile({ provider: 'febbox', fid, sid, shareKey });
+      res.set('Content-Type', out.contentType || 'text/vtt; charset=utf-8');
+      res.set('Access-Control-Allow-Origin', '*');
+      res.set('Cache-Control', 'public, max-age=1800');
+      return res.status(200).send(out.vtt);
+    }
+
+    const url = String(req.query.url || '').trim();
+    if (!url) return res.status(400).json({ error: 'Missing url parameter' });
+    const out = await fetchSubtitleFile(url);
+    res.set('Content-Type', out.contentType || 'text/vtt; charset=utf-8');
+    res.set('Access-Control-Allow-Origin', '*');
     res.set('Cache-Control', 'public, max-age=86400');
-    res.send(vtt);
+    return res.status(200).send(out.vtt);
   } catch (error) {
     sendError(res, error);
   }
