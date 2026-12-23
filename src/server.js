@@ -152,6 +152,7 @@ app.get('/api/search', async (req, res) => {
     supabaseSelected: false,
     fourgetAttempted: false,
     fourgetFallbackUsed: false,
+    fourgetYearFallbackUsed: false,
     fourgetCandidateCount: 0,
     fourgetStatus: null,
     fourgetErrorMessage: null,
@@ -178,6 +179,7 @@ app.get('/api/search', async (req, res) => {
         if (dbKeys.length > 0) {
           const valid = await selectFirstValidShare(dbKeys, {
             febboxApi: febboxAPI,
+            mediaType: media.type,
             timeoutMs: Math.min(15000, Math.max(2000, remainingMs()))
           });
           if (valid) {
@@ -239,6 +241,7 @@ app.get('/api/search', async (req, res) => {
       candidates = await search4getCandidates({
         title,
         year,
+        mediaType: media.type,
         serviceUrl: searchServiceUrl,
         timeoutMs: Math.min(searchTimeoutMs, Math.max(1000, remainingMs())),
         maxResults: 5
@@ -252,18 +255,33 @@ app.get('/api/search', async (req, res) => {
       throw err;
     }
 
-    if (!candidates.length) {
-      const error = new Error('No FebBox share found for this title');
-      error.status = 404;
-      diag.fourgetStatus = 404;
-      logSearchResult();
-      throw error;
-    }
-
-    const valid = await selectFirstValidShare(candidates, {
+    let valid = candidates.length ? await selectFirstValidShare(candidates, {
       febboxApi: febboxAPI,
+      mediaType: media.type,
       timeoutMs: Math.min(15000, Math.max(2000, remainingMs()))
-    });
+    }) : null;
+
+    // If a year-qualified search (or its shares) produced no valid result,
+    // repeat once without the year before returning 404.
+    if (!valid && year && remainingMs() > 1000) {
+      diag.fourgetYearFallbackUsed = true;
+      const fallbackCandidates = await search4getCandidates({
+        title,
+        year: '',
+        mediaType: media.type,
+        serviceUrl: searchServiceUrl,
+        timeoutMs: Math.min(searchTimeoutMs, Math.max(1000, remainingMs())),
+        maxResults: 5
+      });
+      diag.fourgetCandidateCount += fallbackCandidates.length;
+      if (fallbackCandidates.length) {
+        valid = await selectFirstValidShare(fallbackCandidates, {
+          febboxApi: febboxAPI,
+          mediaType: media.type,
+          timeoutMs: Math.min(15000, Math.max(2000, remainingMs()))
+        });
+      }
+    }
 
     if (!valid) {
       const error = new Error('No valid FebBox share found for this title');
