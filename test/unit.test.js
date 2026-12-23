@@ -867,9 +867,10 @@ test('GET /api/search: ignores invalid domains/malformed URLs and uses valid feb
   delete process.env.SUPABASE_URL;
   delete process.env.SUPABASE_SERVICE_ROLE_KEY;
 
-  stubFebboxFileList(async (shareKey) => {
-    if (shareKey === 'REALKEY') return [{ fid: 7, is_dir: 0, file_name: 'v.mp4' }];
-    throw new Error('unexpected ' + shareKey);
+  stubFebboxFileList(async (shareKey, parentId) => {
+    if (shareKey === 'REALKEY' && String(parentId) === '0') return [{ fid: 77, is_dir: 1, file_name: 'Season 1' }];
+    if (shareKey === 'REALKEY' && String(parentId) === '77') return [{ fid: 7, is_dir: 0, file_name: 'Show.S01E01.mkv' }];
+    throw new Error('unexpected ' + shareKey + '/' + parentId);
   });
 
   globalThis.fetch = async (url, opts) => {
@@ -942,7 +943,11 @@ test('GET /api/search: movie and TV type are preserved in response and used for 
   process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-key';
   const seenTypes = [];
 
-  stubFebboxFileList(async () => [{ fid: 1, is_dir: 0, file_name: 'v.mkv' }]);
+  stubFebboxFileList(async (shareKey, parentId) => {
+    if (shareKey === 'TVKEY' && String(parentId) === '0') return [{ fid: 88, is_dir: 1, file_name: 'Season 1' }];
+    if (shareKey === 'TVKEY' && String(parentId) === '88') return [{ fid: 1, is_dir: 0, file_name: 'Real.Steel.S01E01.mkv' }];
+    return [{ fid: 1, is_dir: 0, file_name: 'Real.Steel.2011.mkv' }];
+  });
 
   globalThis.fetch = async (url, opts) => {
     const u = String(url);
@@ -1537,4 +1542,87 @@ test('subtitle file proxy converts SRT to VTT and rejects removed hosts', async 
   } finally {
     globalThis.fetch = real;
   }
+});
+
+
+test('GET /api/search: Breaking Bad TV results reject El Camino and select the series folder', async () => {
+  delete process.env.SUPABASE_URL;
+  delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const calls = [];
+
+  stubFebboxFileList(async (shareKey, parentId) => {
+    calls.push(`${shareKey}:${parentId}`);
+    if (shareKey === 'qg-BiSlE' && String(parentId) === '0') {
+      return [{ fid: 900, is_dir: 0, file_name: 'El.Camino.2019.mkv' }];
+    }
+    if (shareKey === 'fNBTg8at' && String(parentId) === '0') {
+      return [{ fid: 100, is_dir: 1, file_name: 'Season 1' }, { fid: 200, is_dir: 1, file_name: 'Season 2' }];
+    }
+    if (shareKey === 'fNBTg8at' && String(parentId) === '100') {
+      return [{ fid: 101, is_dir: 0, file_name: 'Breaking.Bad.S01E01.mkv' }];
+    }
+    throw new Error(`unexpected share lookup ${shareKey}/${parentId}`);
+  });
+
+  globalThis.fetch = async (url, opts) => {
+    const u = String(url);
+    if (u.startsWith('http://127.0.0.1') || u.startsWith('http://localhost')) return realFetch(url, opts);
+    if (u.includes('/api/v1/web')) {
+      return jsonResponse({
+        status: 'ok',
+        web: [
+          {
+            title: 'El Camino: A Breaking Bad Movie (2019) Shared by ShowBox',
+            description: 'El Camino movie',
+            url: 'https://www.febbox.com/share/qg-BiSlE'
+          },
+          {
+            title: 'Breaking Bad Shared by ShowBox - FebBox',
+            description: 'Breaking Bad. 82 files. season 1. season 2. Folder.',
+            url: 'https://www.febbox.com/share/fNBTg8at'
+          }
+        ]
+      });
+    }
+    return realFetch(url, opts);
+  };
+
+  const res = await getJson('/api/search?type=tv&title=Breaking%20Bad&year=2008');
+  assert.equal(res.status, 200);
+  assert.equal(res.body.list[0].id, 'fNBTg8at');
+  assert.ok(!calls.some((call) => call.startsWith('qg-BiSlE:')));
+});
+
+test('GET /api/search: retries without year when the year-qualified search has no results', async () => {
+  delete process.env.SUPABASE_URL;
+  delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const queries = [];
+
+  stubFebboxFileList(async () => [{ fid: 55, is_dir: 0, file_name: 'Movie.2000.mkv' }]);
+
+  globalThis.fetch = async (url, opts) => {
+    const u = String(url);
+    if (u.startsWith('http://127.0.0.1') || u.startsWith('http://localhost')) return realFetch(url, opts);
+    if (u.includes('/api/v1/web')) {
+      const query = new URL(u).searchParams.get('s') || '';
+      queries.push(query);
+      if (query.includes('"2000"')) return jsonResponse({ status: 'ok', web: [] });
+      return jsonResponse({
+        status: 'ok',
+        web: [{
+          title: 'Sample Movie Shared by ShowBox',
+          description: 'Movie folder',
+          url: 'https://www.febbox.com/share/FALLBACKYEAR'
+        }]
+      });
+    }
+    return realFetch(url, opts);
+  };
+
+  const res = await getJson('/api/search?type=movie&title=Sample%20Movie&year=2000');
+  assert.equal(res.status, 200);
+  assert.equal(res.body.list[0].id, 'FALLBACKYEAR');
+  assert.equal(queries.length, 2);
+  assert.ok(queries[0].includes('"2000"'));
+  assert.ok(!queries[1].includes('"2000"'));
 });
