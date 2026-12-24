@@ -324,7 +324,7 @@ export async function fetchFebboxSubtitleCatalog({ fid, shareKey, cookie } = {})
 // -----------------------------
 // MySubs (verified, no key)
 // -----------------------------
-async function searchMySubs({ imdbId, isSeries, season, episode }) {
+async function searchMySubs({ imdbId, isSeries, season, episode, fileName }) {
   // Query once without a language filter. Languages are discovered from the
   // real subtitle metadata returned, never from a hardcoded/filtered list.
   const url = new URL(`${MYSUBS_BASE}/titles/${encodeURIComponent(imdbId)}/subtitles`);
@@ -358,7 +358,7 @@ async function searchMySubs({ imdbId, isSeries, season, episode }) {
       lang,
       format: inferFormat(direct, file.format),
       directUrl: direct
-    });
+    }, { fileName });
     if (r) results.push(r);
   }
   return results;
@@ -367,7 +367,7 @@ async function searchMySubs({ imdbId, isSeries, season, episode }) {
 // -----------------------------
 // subtitles.website (verified, no key)
 // -----------------------------
-async function searchSubtitlesWebsite({ imdbId, isSeries, season, episode }) {
+async function searchSubtitlesWebsite({ imdbId, isSeries, season, episode, fileName }) {
   // Single unfiltered query; languages come from the returned metadata.
   const url = new URL(`${SW_BASE}/api/search/subtitles`);
   url.searchParams.set('imdb', imdbId);
@@ -401,7 +401,7 @@ async function searchSubtitlesWebsite({ imdbId, isSeries, season, episode }) {
       lang,
       format: inferFormat(direct, item.format),
       directUrl: direct
-    });
+    }, { fileName });
     if (r) out.push(r);
   }
   return out;
