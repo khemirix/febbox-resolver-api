@@ -1754,6 +1754,19 @@ test('FebBox auth cookie is never forwarded to an untrusted redirect host', asyn
   }
 });
 
+test('series episode matching rejects missing or wrong identifiers', () => {
+  assert.equal(episodeMatch('Show.S01E04.1080p.mkv', 1, 4), true);
+  assert.equal(episodeMatch('Show.S02E04.1080p.mkv', 1, 4), false);
+  assert.equal(episodeMatch('Show.1080p.WEB-DL.mkv', 1, 4), false);
+  assert.equal(episodeMatch('', 1, 4), false);
+});
+
+test('FebBox official FebCloud subtitle hosts are allowed only for subtitle files', () => {
+  assert.ok(isAllowedFebboxSubtitleUrl('https://images.febcloud.com/subtitle/test.ar.srt'));
+  assert.ok(isAllowedFebboxSubtitleUrl('https://static.febcloud.com/subtitle/test.en.vtt'));
+  assert.equal(isAllowedFebboxSubtitleUrl('https://attacker.example/test.srt'), null);
+});
+
 test('FebBox subtitle discovery works with fid/shareKey even when IMDb is unavailable', async () => {
   const { __clearSubtitleCachesForTests, configureSubtitleService, searchSubtitles } = await import('../src/SubtitlesAPI.js');
   __clearSubtitleCachesForTests();
