@@ -375,18 +375,25 @@ app.get('/api/febbox/links', async (req, res) => {
     const links = await febboxAPI.getLinks(shareKey, fid);
     res.json(links);
   } catch (error) {
-    const upstreamStatus = error.upstreamHttpStatus || error.status || 502;
+    const upstreamHttpStatus = Number.isInteger(error.upstreamHttpStatus)
+      ? error.upstreamHttpStatus
+      : null;
+    const febboxCode = typeof error.upstreamCode !== 'undefined'
+      ? String(error.upstreamCode)
+      : null;
     const errorMessage = error.message || 'unknown error';
+    const upstreamDetails = [
+      upstreamHttpStatus !== null ? `Upstream HTTP status: ${upstreamHttpStatus}` : 'Upstream HTTP status: unavailable',
+      febboxCode !== null ? `FebBox response code: ${febboxCode}` : null,
+      typeof error.upstreamLoginRequired === 'boolean' ? `login_required: ${error.upstreamLoginRequired}` : null
+    ].filter(Boolean).join('; ');
     const diagnosticError = new Error(
       `FebBox links request failed: ${errorMessage}. ` +
       `Cookie present: ${cookiePresent}, starts with "ui=": ${cookieStartsWithUi}. ` +
-      `Upstream status: ${upstreamStatus}.`
+      `${upstreamDetails}.`
     );
-    // Preserve the real upstream status instead of accidentally converting it to HTTP 500.
-    diagnosticError.status = error.status || upstreamStatus;
-    diagnosticError.upstreamHttpStatus = upstreamStatus;
-    diagnosticError.cookiePresent = cookiePresent;
-    diagnosticError.cookieStartsWithUi = cookieStartsWithUi;
+    // Keep our API's auth classification separate from FebBox's actual HTTP status.
+    diagnosticError.status = error.status || upstreamHttpStatus || 502;
     sendError(res, diagnosticError);
   }
 });
