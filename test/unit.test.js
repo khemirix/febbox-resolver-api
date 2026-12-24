@@ -1143,6 +1143,36 @@ test('FEBBOX_AUTH_CONFIGURED reflects env var presence', () => {
   assert.equal(api2.headers.cookie, 'ui=some-token');
 });
 
+test('GET /api/febbox/links reports FebBox HTTP status separately from JSON login code', async () => {
+  const originalCookie = febboxAPI.headers.cookie;
+  febboxAPI.headers.cookie = 'ui=test-session-token';
+
+  globalThis.fetch = async (url, opts) => {
+    const target = String(url);
+    if (target.startsWith('http://127.0.0.1') || target.startsWith('http://localhost')) {
+      return realFetch(url, opts);
+    }
+    if (target.startsWith('https://www.febbox.com/console/video_quality_list')) {
+      assert.equal(opts.headers.cookie, 'ui=test-session-token');
+      return new Response(JSON.stringify({ code: -1, msg: 'Please login' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+    throw new Error(`unexpected outbound request: ${target}`);
+  };
+
+  try {
+    const result = await getJson('/api/febbox/links?shareKey=fNBTg8at&fid=19569253');
+    assert.equal(result.status, 401);
+    assert.match(result.body.error, /Upstream HTTP status: 200/);
+    assert.match(result.body.error, /FebBox response code: -1/);
+    assert.doesNotMatch(result.body.error, /Upstream HTTP status: 401/);
+  } finally {
+    febboxAPI.headers.cookie = originalCookie;
+  }
+});
+
 test('FebBoxApi cookie is not exposed in health response or logs', async () => {
   process.env.FEBBOX_SESSION_COOKIE = 'secret-session-value-xyz';
   const { result, entries } = await captureLogs(async () => getJson('/api/health'));
