@@ -17,13 +17,15 @@ class FebboxAPI {
         this._setAuthCookie(getFebboxSessionCookie());
     }
 
-    // Set the auth cookie for requests
+   // Set the auth cookie for requests
     _setAuthCookie(cookie) {
         if (!cookie) {
             return this;
         }
 
-        this.headers.cookie = String(cookie).startsWith('ui=') ? String(cookie) : `ui=${cookie}`;
+        const cookieValue = String(cookie).startsWith('ui=') ? String(cookie) : `ui=${cookie}`;
+        this.headers.cookie = cookieValue;
+        this.headers['x-auth-cookie'] = cookieValue;
         return this;
     }
 
