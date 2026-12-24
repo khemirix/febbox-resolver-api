@@ -382,8 +382,13 @@ app.get('/api/febbox/links', async (req, res) => {
       ? String(error.upstreamCode)
       : null;
     const errorMessage = error.message || 'unknown error';
+    const redirectHops = Array.isArray(error.redirectChain)
+      ? error.redirectChain.map((hop) => `${hop.status} ${hop.from}->${hop.to}`).join(',')
+      : '';
     const upstreamDetails = [
       upstreamHttpStatus !== null ? `Upstream HTTP status: ${upstreamHttpStatus}` : 'Upstream HTTP status: unavailable',
+      error.upstreamHost ? `Final upstream host: ${String(error.upstreamHost).slice(0, 120)}` : null,
+      redirectHops ? `Redirects: ${redirectHops.slice(0, 240)}` : null,
       febboxCode !== null ? `FebBox response code: ${febboxCode}` : null,
       typeof error.upstreamLoginRequired === 'boolean' ? `login_required: ${error.upstreamLoginRequired}` : null
     ].filter(Boolean).join('; ');
