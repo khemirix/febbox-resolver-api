@@ -469,26 +469,38 @@ function normalizeFebboxResult(raw, shareKey) {
 }
 
 export async function searchSubtitles({ imdbId, type, season, episode, fid, shareKey, provider } = {}) {
-  if (!/^tt\d+$/.test(String(imdbId || ''))) {
-    return { results: [], languages: [], errors: [{ source: 'input', message: 'Invalid imdb id' }], subtitle: null };
-  }
   const isSeries = isSeriesType(type);
   const s = season == null || season === '' ? undefined : Number(season);
   const e = episode == null || episode === '' ? undefined : Number(episode);
-  if (isSeries && (!Number.isFinite(s) || !Number.isFinite(e) || s <= 0 || e <= 0)) {
-    return { results: [], languages: [], errors: [{ source: 'input', message: 'Missing season/episode for series' }], subtitle: null };
-  }
-
+  const hasEpisodeContext = Number.isFinite(s) && Number.isFinite(e) && s > 0 && e > 0;
   const providers = pickProviders(provider);
   const cacheProvider = providers.length === 1 ? providers[0] : 'auto';
   const fidNorm = Number.isFinite(Number(fid)) && Number(fid) > 0 ? String(Math.trunc(Number(fid))) : '';
+  const shareKeyNorm = cleanText(shareKey || '', 120);
+  const hasFebboxContext = Boolean(fidNorm && shareKeyNorm);
+  const hasValidImdb = /^tt\d+$/.test(String(imdbId || ''));
+
+  // FebBox is tied to the actual selected file (fid + shareKey), so it can
+  // discover player subtitles without IMDb. IMDb is required only for the
+  // external catalog providers.
+  if (!hasValidImdb && !(providers.includes('febbox') && hasFebboxContext)) {
+    return { results: [], languages: [], errors: [{ source: 'input', message: 'A valid IMDb id or FebBox file context is required' }], subtitle: null };
+  }
+  // External TV subtitle providers need season/episode metadata. FebBox does
+  // not: the selected fid already identifies the exact episode.
+  if (isSeries && !hasEpisodeContext && !(providers.includes('febbox') && hasFebboxContext)) {
+    return { results: [], languages: [], errors: [{ source: 'input', message: 'Missing season/episode for series' }], subtitle: null };
+  }
+
+  const useExternalProviders = hasValidImdb && (!isSeries || hasEpisodeContext);
   const cacheKey = JSON.stringify({
-    v: 3,
-    imdbId, type: isSeries ? 'series' : 'movie',
-    s: isSeries ? s : '',
-    e: isSeries ? e : '',
+    v: 4,
+    imdbId: hasValidImdb ? String(imdbId) : '',
+    type: isSeries ? 'series' : 'movie',
+    s: isSeries ? (hasEpisodeContext ? s : '') : '',
+    e: isSeries ? (hasEpisodeContext ? e : '') : '',
     fid: fidNorm,
-    shareKey: cleanText(shareKey || '', 120),
+    shareKey: shareKeyNorm,
     provider: cacheProvider
   });
   const cached = cacheGet(cacheKey);
@@ -503,7 +515,7 @@ export async function searchSubtitles({ imdbId, type, season, episode, fid, shar
     if (fidNorm && cleanText(shareKey || '', 120)) {
       try {
         const fb = await withTimeout(
-          febboxProvider.search({ fid: fidNorm, shareKey: cleanText(shareKey || '', 120), imdbId, type: isSeries ? 'series' : 'movie', season: s, episode: e }),
+          febboxProvider.search({ fid: fidNorm, shareKey: shareKeyNorm, imdbId: hasValidImdb ? imdbId : null, type: isSeries ? 'series' : 'movie', season: s, episode: e }),
           FETCH_TIMEOUT_MS,
           'febbox'
         );
@@ -515,7 +527,7 @@ export async function searchSubtitles({ imdbId, type, season, episode, fid, shar
           if (!r || !r.sid) continue;
           try {
             const content = await withTimeout(
-              febboxProvider.getContent({ fid: r.fid, sid: r.sid, shareKey: cleanText(shareKey || '', 120), url: '' }),
+              febboxProvider.getContent({ fid: r.fid, sid: r.sid, shareKey: shareKeyNorm, url: '' }),
               FETCH_TIMEOUT_MS,
               'febbox-subtitle'
             );
@@ -524,7 +536,7 @@ export async function searchSubtitles({ imdbId, type, season, episode, fid, shar
             // unverifiable/invalid -> skip
           }
         }
-        const normalizedFb = verified.map((r) => normalizeFebboxResult(r, cleanText(shareKey || '', 120))).filter(Boolean);
+        const normalizedFb = verified.map((r) => normalizeFebboxResult(r, shareKeyNorm)).filter(Boolean);
         if (normalizedFb.length > 0) {
           results = results.concat(normalizedFb);
           febboxMeta = { available: true, resultCount: normalizedFb.length, authError: false };
@@ -542,7 +554,7 @@ export async function searchSubtitles({ imdbId, type, season, episode, fid, shar
   }
 
   // 2) External providers (always attempted unless a single-provider non-febbox was requested).
-  const externalProviders = providers.filter((p) => p !== 'febbox');
+  const externalProviders = useExternalProviders ? providers.filter((p) => p !== 'febbox') : [];
   if (externalProviders.length > 0) {
     const ctx = { imdbId, isSeries, season: s, episode: e, signalLangs: [] };
     const settled = await Promise.all(externalProviders.map((name) => runProvider(name, ctx)));
