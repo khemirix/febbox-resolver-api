@@ -25,7 +25,6 @@ class FebboxAPI {
 
         const cookieValue = String(cookie).startsWith('ui=') ? String(cookie) : `ui=${cookie}`;
         this.headers.cookie = cookieValue;
-        this.headers['x-auth-cookie'] = cookieValue;
         return this;
     }
 
@@ -53,7 +52,12 @@ class FebboxAPI {
             headers,
             signal: AbortSignal.timeout(20000)
         });
-        if (!response.ok) throw new Error(`Error fetching data from ${url}: ${response.statusText}`);
+        if (!response.ok) {
+            const error = new Error(`Error fetching data from ${url}: ${response.statusText}`);
+            error.status = response.status;
+            error.upstreamHttpStatus = response.status;
+            throw error;
+        }
 
         const text = await response.text();
         let data;
