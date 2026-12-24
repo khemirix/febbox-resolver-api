@@ -223,15 +223,33 @@ export function createFebboxSubtitleProvider(options = {}) {
   }
 
   async function fetchJsonSafe(url, { method = 'GET', headers, body, label }) {
-    const res = await fetchImpl(url, {
-      method,
-      headers,
-      body,
-      redirect: 'manual',
-      signal: AbortSignal.timeout(timeoutMs)
-    });
-    if (res.status >= 300 && res.status < 400) {
-      throw Object.assign(new Error('Unexpected redirect'), { status: 502, label });
+    const allowedHosts = new Set(['febbox.com', 'www.febbox.com', 'febcloud.com', 'www.febcloud.com']);
+    let currentUrl = new URL(url);
+    let res = null;
+
+    // Fetch manually so Node does not silently drop the session cookie when
+    // FebBox redirects to its official FebCloud domain after the rebrand.
+    // Never forward the cookie to an unrelated host.
+    for (let hop = 0; hop <= 5; hop++) {
+      if (currentUrl.protocol !== 'https:' || !allowedHosts.has(currentUrl.hostname.toLowerCase())) {
+        throw Object.assign(new Error('Untrusted FebBox redirect destination'), { status: 502, label });
+      }
+      res = await fetchImpl(currentUrl.href, {
+        method,
+        headers: { ...headers },
+        body,
+        redirect: 'manual',
+        signal: AbortSignal.timeout(timeoutMs)
+      });
+      if (![301, 302, 303, 307, 308].includes(res.status)) break;
+      const location = res.headers && res.headers.get ? res.headers.get('location') : '';
+      if (!location) throw Object.assign(new Error('FebBox redirect missing Location header'), { status: 502, label });
+      const nextUrl = new URL(location, currentUrl);
+      if (nextUrl.protocol !== 'https:' || !allowedHosts.has(nextUrl.hostname.toLowerCase())) {
+        throw Object.assign(new Error('FebBox redirected outside official FebBox/FebCloud domains'), { status: 502, label });
+      }
+      currentUrl = nextUrl;
+      if (hop === 5) throw Object.assign(new Error('Too many FebBox redirects'), { status: 502, label });
     }
     const text = await readTextLimited(res, MAX_HTML_BYTES);
     let data = null;
