@@ -1753,3 +1753,41 @@ test('FebBox auth cookie is never forwarded to an untrusted redirect host', asyn
     globalThis.fetch = original;
   }
 });
+
+test('FebBox subtitle discovery works with fid/shareKey even when IMDb is unavailable', async () => {
+  const { __clearSubtitleCachesForTests, configureSubtitleService, searchSubtitles } = await import('../src/SubtitlesAPI.js');
+  __clearSubtitleCachesForTests();
+
+  let playerCalls = 0;
+  const fetchImpl = async (url) => {
+    const u = new URL(String(url));
+    if (u.hostname === 'www.febbox.com' && u.pathname === '/file/player') {
+      playerCalls++;
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => 'text/html' },
+        text: async () => '<ul><li data-sid="9001" data-lang="ar" data-language="Arabic" data-url="https://images.febbox.com/subtitle/movie.ar.srt">Arabic</li></ul>'
+      };
+    }
+    throw new Error('Unexpected provider request without IMDb: ' + u.hostname);
+  };
+
+  configureSubtitleService({ febboxCookie: 'test-session', fetchImpl });
+  try {
+    const data = await searchSubtitles({
+      type: 'movie',
+      fid: 48906043,
+      shareKey: 'rSCLxEpz',
+      provider: 'auto'
+    });
+
+    assert.equal(playerCalls, 1);
+    assert.ok(data.results.some((item) => item.provider === 'febbox' && item.lang === 'ar'));
+    assert.equal(data.results[0].provider, 'febbox');
+    assert.equal(data.errors.length, 0);
+  } finally {
+    configureSubtitleService({});
+    __clearSubtitleCachesForTests();
+  }
+});
