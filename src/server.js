@@ -404,7 +404,7 @@ app.get('/api/febbox/links', async (req, res) => {
 });
 
 app.get('/api/subtitles/search', async (req, res) => {
-  const { imdb, type, season, episode, fid, shareKey, provider } = req.query;
+  const { imdb, type, season, episode, fid, shareKey, fileName, provider } = req.query;
   const requestedProvider = String(provider || 'auto').trim().toLowerCase();
   const safeProvider = (requestedProvider === 'mysubs' || requestedProvider === 'subtitles-website' || requestedProvider === 'febbox')
     ? requestedProvider
@@ -418,6 +418,7 @@ app.get('/api/subtitles/search', async (req, res) => {
       episode,
       fid,
       shareKey,
+      fileName,
       provider: safeProvider
     });
     // Backward-compatible: keep `subtitle` (first/best result) while adding
