@@ -67,12 +67,16 @@ class FebboxAPI {
             data = null;
         }
 
-        // Febbox replies with a JSON "Please login" payload instead of an HTTP 401.
+        // Keep the real HTTP response status separate from the API-level status
+        // we expose to our client. FebBox may return HTTP 200 with code=-1.
         if (data && (data.login_required || data.code === -1)) {
             const error = new Error(
                 `Febbox login required or session expired${data.msg ? `: ${data.msg}` : ''}.`
             );
             error.status = 401;
+            error.upstreamHttpStatus = response.status;
+            if (typeof data.code !== 'undefined') error.upstreamCode = data.code;
+            if (typeof data.login_required !== 'undefined') error.upstreamLoginRequired = Boolean(data.login_required);
             throw error;
         }
         return data === null ? text : data;
