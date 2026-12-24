@@ -121,22 +121,21 @@ function episodeMetadataMatches(item, season, episode) {
 }
 
 function subtitleReleaseMatchScore(release, fileName) {
-  const norm = (v) => String(v || '').toLowerCase().replace(/\\.(mkv|mp4|avi|mov|webm|srt|vtt)$/i, '').replace(/[^a-z0-9]+/g, ' ').trim();
+  const norm = (v) => String(v || '').toLowerCase().replace(/\.(mkv|mp4|avi|mov|webm|srt|vtt)$/i, '').replace(/[^a-z0-9]+/g, ' ').trim();
   const sub = norm(release), video = norm(fileName);
   if (!sub || !video) return 0;
   let score = 0;
-  const sy = sub.match(/\\b(19|20)\\d{2}\\b/), vy = video.match(/\\b(19|20)\\d{2}\\b/);
+  const sy = sub.match(/\b(19|20)\d{2}\b/), vy = video.match(/\b(19|20)\d{2}\b/);
   if (sy && vy) score += sy[0] === vy[0] ? 25 : -100;
-  const sr = sub.match(/\\b(2160p|1080p|720p|480p|4k)\\b/), vr = video.match(/\\b(2160p|1080p|720p|480p|4k)\\b/);
+  const sr = sub.match(/\b(2160p|1080p|720p|480p|4k)\b/), vr = video.match(/\b(2160p|1080p|720p|480p|4k)\b/);
   if (sr && vr) score += sr[0] === vr[0] ? 12 : -4;
   const vt = new Set(video.split(' ').filter((x) => x.length >= 3));
   const shared = new Set(sub.split(' ').filter((x) => x.length >= 3 && vt.has(x)));
   score += Math.min(shared.size, 8) * 3;
-  const sg = sub.match(/\\b([a-z0-9]{2,})$/), vg = video.match(/\\b([a-z0-9]{2,})$/);
+  const sg = sub.match(/\b([a-z0-9]{2,})$/), vg = video.match(/\b([a-z0-9]{2,})$/);
   if (sg && vg && sg[1] === vg[1]) score += 15;
   return score;
 }
-
 function allowedSubtitleUrl(url) {
   const raw = String(url || '').trim();
   let u;
