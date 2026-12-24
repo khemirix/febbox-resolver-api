@@ -1707,3 +1707,49 @@ test('GET /api/search: retries without year when the year-qualified search has n
   assert.ok(queries[0].includes('"2000"'));
   assert.ok(!queries[1].includes('"2000"'));
 });
+
+
+test('FebBox auth cookie survives redirects between official FebBox and FebCloud domains only', async () => {
+  const api = new FebboxAPI();
+  api.headers.cookie = 'ui=test-session';
+  const calls = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = async (url, options = {}) => {
+    const target = new URL(String(url));
+    calls.push({ host: target.hostname, cookie: options.headers && options.headers.cookie, redirect: options.redirect });
+    if (target.hostname === 'www.febbox.com') {
+      return new Response(null, { status: 302, headers: { location: 'https://www.febcloud.com/console/video_quality_list?fid=123' } });
+    }
+    return new Response(JSON.stringify({ code: 1, html: '<div></div>' }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' }
+    });
+  };
+  try {
+    const data = await api._fetchJson('https://www.febbox.com/console/video_quality_list?fid=123');
+    assert.equal(data.code, 1);
+    assert.deepEqual(calls.map((call) => call.host), ['www.febbox.com', 'www.febcloud.com']);
+    assert.ok(calls.every((call) => call.cookie === 'ui=test-session'));
+    assert.ok(calls.every((call) => call.redirect === 'manual'));
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test('FebBox auth cookie is never forwarded to an untrusted redirect host', async () => {
+  const api = new FebboxAPI();
+  api.headers.cookie = 'ui=test-session';
+  const original = globalThis.fetch;
+  globalThis.fetch = async () => new Response(null, {
+    status: 302,
+    headers: { location: 'https://attacker.example/steal' }
+  });
+  try {
+    await assert.rejects(
+      () => api._fetchJson('https://www.febbox.com/console/video_quality_list?fid=123'),
+      /redirected outside the official FebBox\/FebCloud domains/
+    );
+  } finally {
+    globalThis.fetch = original;
+  }
+});
