@@ -1,16 +1,20 @@
 import { JSDOM } from 'jsdom';
 
-// The Febbox session is bundled here so the resolver needs no extra configuration.
-// Keep this value out of logs, docs, test output, and API responses.
-const FEBBOX_SESSION_COOKIE = 'eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJpYXQiOjE3OTUzMDAxNDIsIm5iZiI6MTc5NTMwMDE0MiwiZXhwIjoxODI2NDA0MTYyLCJkYXRhIjp7InVpZCI6NDY4ODQwLCJ0b2tlbiI6Ijk2ZjVkZGJhM2Y2NDM5NzVjODkwODBmNTVlZjY1MjI0In19.hYlteRsTANWskfdzBmNiKBRzXbyojzB058bYHaebGaQ';
+// The FebBox session cookie is read from the FEBBOX_SESSION_COOKIE environment
+// variable on each instantiation. It is never bundled in source, never logged,
+// never returned by the API, and never written to tests or docs.
+// Accepts either a raw session token or a complete cookie string beginning with "ui=".
+export function getFebboxSessionCookie() {
+  return process.env.FEBBOX_SESSION_COOKIE || '';
+}
 
-export const FEBBOX_AUTH_CONFIGURED = Boolean(FEBBOX_SESSION_COOKIE);
+export const FEBBOX_AUTH_CONFIGURED = () => Boolean(getFebboxSessionCookie());
 
 class FebboxAPI {
     constructor() {
         this.baseUrl = 'https://www.febbox.com';
         this.headers = this._getDefaultHeaders();
-        this._setAuthCookie(FEBBOX_SESSION_COOKIE);
+        this._setAuthCookie(getFebboxSessionCookie());
     }
 
     // Set the auth cookie for requests

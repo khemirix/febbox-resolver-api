@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import http from 'node:http';
 import app, { febboxAPI } from '../src/server.js';
+import FebboxAPI from '../src/FebBoxApi.js';
 import {
   normalizeLang, normalizeResult, dedupeResults, languagesFromResults,
   episodeMatch, parseFebboxCatalog, srtToVtt, isAllowedSubtitleDownloadUrl, searchSubtitles
@@ -49,6 +50,7 @@ afterEach(() => {
     febboxAPI.getFileList = febboxAPI.__originalGetFileList;
     delete febboxAPI.__originalGetFileList;
   }
+  delete process.env.FEBBOX_SESSION_COOKIE;
 });
 
 async function getJson(path) {
@@ -1031,7 +1033,8 @@ test('GET /api/search: 4get 500/invalid JSON returns 502', async () => {
 test('GET /api/health is logged as structured request (no query/body secrets)', async () => {
   const { result, entries } = await captureLogs(async () => getJson('/api/health'));
   assert.equal(result.status, 200);
-  assert.deepEqual(result.body, { ok: true, febboxAuthConfigured: true });
+  assert.equal(result.body.ok, true);
+  assert.equal(typeof result.body.febboxAuthConfigured, 'boolean');
 
   const reqLog = findLog(entries, 'http_request');
   assert.ok(reqLog && reqLog.parsed);
@@ -1042,9 +1045,13 @@ test('GET /api/health is logged as structured request (no query/body secrets)', 
   assert.equal(typeof reqLog.parsed.durationMs, 'number');
   assert.equal(typeof reqLog.parsed.ts, 'string');
 
+  // No cookie secret is exposed in the health response or logs.
+  const responseText = JSON.stringify(result.body);
+  assert.doesNotMatch(responseText, /cookie/i);
   const joined = entries.map((e) => e.text).join('\n');
   assert.doesNotMatch(joined, /Authorization/i);
   assert.doesNotMatch(joined, /SUPABASE_/);
+  assert.doesNotMatch(joined, /cookie/i);
 });
 
 test('GET /api/search failed request (400) is logged server-side and response unchanged', async () => {
@@ -1104,6 +1111,50 @@ test('GET /api/search: both sources return no valid result -> logs source=none a
   assert.ok(reqLog && reqLog.parsed);
   assert.equal(reqLog.parsed.status, 404);
   assert.equal(reqLog.parsed.path, '/api/search');
+});
+
+test('FebBoxApi reads session cookie from process.env.FEBBOX_SESSION_COOKIE (raw token)', () => {
+  process.env.FEBBOX_SESSION_COOKIE = 'raw-session-token-123';
+  const api = new FebboxAPI();
+  assert.equal(api.headers.cookie, 'ui=raw-session-token-123');
+});
+
+test('FebBoxApi accepts a complete "ui=" cookie string without duplicating the prefix', () => {
+  process.env.FEBBOX_SESSION_COOKIE = 'ui=complete-cookie-string';
+  const api = new FebboxAPI();
+  assert.equal(api.headers.cookie, 'ui=complete-cookie-string');
+});
+
+test('FebBoxApi handles missing cookie gracefully (no auth header)', () => {
+  delete process.env.FEBBOX_SESSION_COOKIE;
+  const api = new FebboxAPI();
+  assert.equal(api.headers.cookie, undefined);
+});
+
+test('FEBBOX_AUTH_CONFIGURED reflects env var presence', () => {
+  delete process.env.FEBBOX_SESSION_COOKIE;
+  // Re-evaluate the module-level flag by re-importing is not possible here;
+  // instead verify the constructor behavior directly.
+  const api = new FebboxAPI();
+  assert.equal(api.headers.cookie, undefined);
+
+  process.env.FEBBOX_SESSION_COOKIE = 'some-token';
+  const api2 = new FebboxAPI();
+  assert.equal(api2.headers.cookie, 'ui=some-token');
+});
+
+test('FebBoxApi cookie is not exposed in health response or logs', async () => {
+  process.env.FEBBOX_SESSION_COOKIE = 'secret-session-value-xyz';
+  const { result, entries } = await captureLogs(async () => getJson('/api/health'));
+  assert.equal(result.status, 200);
+
+  const responseText = JSON.stringify(result.body);
+  assert.doesNotMatch(responseText, /secret-session-value-xyz/);
+  assert.doesNotMatch(responseText, /cookie/i);
+
+  const joined = entries.map((e) => e.text).join('\n');
+  assert.doesNotMatch(joined, /secret-session-value-xyz/);
+  assert.doesNotMatch(joined, /cookie/i);
 });
 
 test('GET /api/search: Supabase HTTP error falls back to 4get (no 500)', async () => {

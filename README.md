@@ -38,6 +38,7 @@ Server/search environment variables:
 | `PORT` | `3000` |
 | `SEARCH_SERVICE_URL` | `https://febbox-search-searxng.onrender.com` |
 | `SEARCH_TIMEOUT_MS` | `18000` (clamped to 1000-60000) |
+| `FEBBOX_SESSION_COOKIE` | FebBox session cookie value. Raw token or complete `ui=...` cookie string. **Required** for `/api/febbox/files` and `/api/febbox/links`. Never commit the actual value. |
 
 Supabase (optional, primary search source; 4get remains fallback):
 
@@ -51,8 +52,8 @@ Supabase (optional, primary search source; 4get remains fallback):
 
 Key selection priority: `SUPABASE_SECRET_KEY` > `SUPABASE_SERVICE_ROLE_KEY` > `SUPABASE_KEY` > `SUPABASE_ANON_KEY`.
 
-The FebBox session is bundled in `src/FebBoxApi.js` as before. It is never
-logged or returned by the API.
+The FebBox session cookie is provided via the `FEBBOX_SESSION_COOKIE` environment
+variable (see Configuration above). It is never logged or returned by the API.
 
 ## Run
 
