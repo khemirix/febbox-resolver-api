@@ -6,7 +6,7 @@ import app, { febboxAPI } from '../src/server.js';
 import FebboxAPI from '../src/FebBoxApi.js';
 import {
   normalizeLang, normalizeResult, dedupeResults, languagesFromResults,
-  episodeMatch, parseFebboxCatalog, srtToVtt, isAllowedSubtitleDownloadUrl, searchSubtitles
+  episodeMatch, parseFebboxCatalog, srtToVtt, isAllowedSubtitleDownloadUrl, searchSubtitles, decodeSubtitleBuffer
 } from '../src/SubtitlesAPI.js';
 import { buildSearchQuery, extractShareKey, findShareKey, search4getCandidates } from '../src/search.js';
 import { clearValidationCache } from '../src/shareValidation.js';
@@ -1752,6 +1752,12 @@ test('FebBox auth cookie is never forwarded to an untrusted redirect host', asyn
   } finally {
     globalThis.fetch = original;
   }
+});
+
+test('subtitle decoder handles UTF-16 BOM and Windows-1256 Arabic', () => {
+  assert.equal(decodeSubtitleBuffer(Buffer.from([0xff, 0xfe, 0x41, 0x00])), 'A');
+  const arabicWindows1256 = Buffer.from([0xe3, 0xd1, 0xcd, 0xc8, 0xc7]);
+  assert.equal(decodeSubtitleBuffer(arabicWindows1256), 'مرحبا');
 });
 
 test('series episode matching rejects missing or wrong identifiers', () => {
