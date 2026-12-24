@@ -366,29 +366,28 @@ app.get('/api/febbox/links', async (req, res) => {
     return res.status(400).json({ error: "Invalid or missing 'fid'" });
   }
 
-  // Diagnostics: capture cookie presence/format and upstream status without exposing secrets.
+  // Safe diagnostics only; never read or expose the cookie value in the response.
   const cookieHeader = febboxAPI.headers.cookie;
-  const cookiePresent = !!cookieHeader;
-  const cookieStartsWithUi = cookieHeader ? String(cookieHeader).startsWith('ui=') : false;
-  // Do NOT log or output the cookie value itself.
+  const cookiePresent = Boolean(cookieHeader);
+  const cookieStartsWithUi = Boolean(cookieHeader && String(cookieHeader).startsWith('ui='));
 
   try {
     const links = await febboxAPI.getLinks(shareKey, fid);
-    // If we reach here, authentication succeeded and links were returned.
     res.json(links);
   } catch (error) {
-    const upstreamStatus = error.status || 502;
+    const upstreamStatus = error.upstreamHttpStatus || error.status || 502;
     const errorMessage = error.message || 'unknown error';
-    // Safe: report whether cookie was present/format, upstream status, and error type — never the cookie value.
-    sendError(res, new Error(
+    const diagnosticError = new Error(
       `FebBox links request failed: ${errorMessage}. ` +
       `Cookie present: ${cookiePresent}, starts with "ui=": ${cookieStartsWithUi}. ` +
       `Upstream status: ${upstreamStatus}.`
-    ));
-    // Attach safe diagnostic fields for server-side inspection (not returned to clients).
-    error.upstreamStatus = upstreamStatus;
-    error.cookiePresent = cookiePresent;
-    error.cookieStartsWithUi = cookieStartsWithUi;
+    );
+    // Preserve the real upstream status instead of accidentally converting it to HTTP 500.
+    diagnosticError.status = error.status || upstreamStatus;
+    diagnosticError.upstreamHttpStatus = upstreamStatus;
+    diagnosticError.cookiePresent = cookiePresent;
+    diagnosticError.cookieStartsWithUi = cookieStartsWithUi;
+    sendError(res, diagnosticError);
   }
 });
 
