@@ -99,18 +99,42 @@ function normalizeLang(input, fallbackName) {
 
 function episodeMatch(name, season, episode) {
   const n = String(name || '').toLowerCase();
-  const s = Number(season);
-  const e = Number(episode);
-  if (!Number.isFinite(s) || !Number.isFinite(e) || s <= 0 || e <= 0) return true;
-  const ss = String(s).padStart(2, '0');
-  const ee = String(e).padStart(2, '0');
-  const patterns = [
-    new RegExp('(^|[^0-9])s0*' + s + '[ ._-]*e0*' + e + '([^0-9]|$)', 'i'),
-    new RegExp('(^|[^0-9])' + s + 'x0*' + e + '([^0-9]|$)', 'i'),
-    new RegExp('(^|[^0-9])season\\s*0*' + s + '\\D+episode\\s*0*' + e + '([^0-9]|$)', 'i')
-  ];
-  if (patterns.some((re) => re.test(name || ''))) return true;
-  return n.includes('s' + ss + 'e' + ee) || n.includes(s + 'x' + ee);
+  const s = Number(season), e = Number(episode);
+  if (!n || !Number.isFinite(s) || !Number.isFinite(e) || s <= 0 || e <= 0) return false;
+  return [
+    new RegExp('(?:^|[^a-z0-9])s0*' + s + '[ ._-]*e0*' + e + '(?:$|[^0-9])', 'i'),
+    new RegExp('(?:^|[^0-9])' + s + 'x0*' + e + '(?:$|[^0-9])', 'i'),
+    new RegExp('(?:^|[^a-z0-9])season\\s*0*' + s + '\\D+episode\\s*0*' + e + '(?:$|[^0-9])', 'i')
+  ].some((re) => re.test(n));
+}
+
+function episodeMetadataMatches(item, season, episode) {
+  const ep = item && item.episode && typeof item.episode === 'object' ? item.episode : {};
+  const hasSeason = ep.season != null && ep.season !== '';
+  const hasEpisode = ep.episode != null && ep.episode !== '';
+  if (hasSeason && Number(ep.season) !== Number(season)) return false;
+  if (hasEpisode && Number(ep.episode) !== Number(episode)) return false;
+  if (hasSeason && hasEpisode) return true;
+  const labels = [item && item.file && item.file.name, item && item.release, item && item.name,
+    item && item.title && (typeof item.title === 'string' ? item.title : item.title.name)].filter(Boolean);
+  return episodeMatch(labels.join(' '), season, episode);
+}
+
+function subtitleReleaseMatchScore(release, fileName) {
+  const norm = (v) => String(v || '').toLowerCase().replace(/\\.(mkv|mp4|avi|mov|webm|srt|vtt)$/i, '').replace(/[^a-z0-9]+/g, ' ').trim();
+  const sub = norm(release), video = norm(fileName);
+  if (!sub || !video) return 0;
+  let score = 0;
+  const sy = sub.match(/\\b(19|20)\\d{2}\\b/), vy = video.match(/\\b(19|20)\\d{2}\\b/);
+  if (sy && vy) score += sy[0] === vy[0] ? 25 : -100;
+  const sr = sub.match(/\\b(2160p|1080p|720p|480p|4k)\\b/), vr = video.match(/\\b(2160p|1080p|720p|480p|4k)\\b/);
+  if (sr && vr) score += sr[0] === vr[0] ? 12 : -4;
+  const vt = new Set(video.split(' ').filter((x) => x.length >= 3));
+  const shared = new Set(sub.split(' ').filter((x) => x.length >= 3 && vt.has(x)));
+  score += Math.min(shared.size, 8) * 3;
+  const sg = sub.match(/\\b([a-z0-9]{2,})$/), vg = video.match(/\\b([a-z0-9]{2,})$/);
+  if (sg && vg && sg[1] === vg[1]) score += 15;
+  return score;
 }
 
 function allowedSubtitleUrl(url) {
@@ -162,7 +186,8 @@ function normalizeResult(raw, defaults = {}) {
     languageName: lang.name,
     ...(lang.nativeName ? { nativeName: lang.nativeName } : {}),
     format,
-    url: proxyUrl(directUrl)
+    url: proxyUrl(directUrl),
+    matchScore: subtitleReleaseMatchScore(release, defaults.fileName || '')
   };
 }
 
@@ -317,11 +342,7 @@ async function searchMySubs({ imdbId, isSeries, season, episode }) {
   for (const item of items) {
     if (!item || typeof item !== 'object') continue;
     if (isSeries && season && episode) {
-      const ep = item.episode || {};
-      const sOk = ep.season == null || Number(ep.season) === Number(season);
-      const eOk = ep.episode == null || Number(ep.episode) === Number(episode);
-      const nameForMatch = (item.file && item.file.name) || item.release || '';
-      if (!(sOk && eOk) && !episodeMatch(nameForMatch, season, episode)) continue;
+      if (!episodeMetadataMatches(item, season, episode)) continue;
     }
     const lang = normalizeLang(item.language || item.lang);
     if (!lang) continue;
@@ -363,7 +384,7 @@ async function searchSubtitlesWebsite({ imdbId, isSeries, season, episode }) {
   for (const item of items) {
     if (!item || typeof item !== 'object') continue;
     if (isSeries && season && episode) {
-      const label = item.release || item.name || item.film_title || '';
+      const label = [item.release, item.name, item.film_title].filter(Boolean).join(' ');
       if (!episodeMatch(label, season, episode)) continue;
     }
     const lang = normalizeLang(item.language || item.lang);
@@ -468,7 +489,7 @@ function normalizeFebboxResult(raw, shareKey) {
   };
 }
 
-export async function searchSubtitles({ imdbId, type, season, episode, fid, shareKey, provider } = {}) {
+export async function searchSubtitles({ imdbId, type, season, episode, fid, shareKey, fileName, provider } = {}) {
   const isSeries = isSeriesType(type);
   const s = season == null || season === '' ? undefined : Number(season);
   const e = episode == null || episode === '' ? undefined : Number(episode);
@@ -501,6 +522,7 @@ export async function searchSubtitles({ imdbId, type, season, episode, fid, shar
     e: isSeries ? (hasEpisodeContext ? e : '') : '',
     fid: fidNorm,
     shareKey: shareKeyNorm,
+    fileName: cleanText(fileName || '', 300),
     provider: cacheProvider
   });
   const cached = cacheGet(cacheKey);
@@ -556,7 +578,7 @@ export async function searchSubtitles({ imdbId, type, season, episode, fid, shar
   // 2) External providers (always attempted unless a single-provider non-febbox was requested).
   const externalProviders = useExternalProviders ? providers.filter((p) => p !== 'febbox') : [];
   if (externalProviders.length > 0) {
-    const ctx = { imdbId, isSeries, season: s, episode: e, signalLangs: [] };
+    const ctx = { imdbId, isSeries, season: s, episode: e, fileName: cleanText(fileName || '', 300), signalLangs: [] };
     const settled = await Promise.all(externalProviders.map((name) => runProvider(name, ctx)));
     for (const r of settled) {
       if (r.status === 'error' && r.error) errors.push({ source: r.name, message: r.error });
