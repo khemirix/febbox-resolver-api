@@ -615,6 +615,25 @@ export async function findArabicSubtitle({ imdbId, type, season, episode }) {
   return ar || null;
 }
 
+function decodeSubtitleBuffer(buffer) {
+  const bytes = Buffer.from(buffer || []);
+  if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) return bytes.subarray(2).toString('utf16le');
+  if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+    const body = Buffer.from(bytes.subarray(2, bytes.length - ((bytes.length - 2) % 2)));
+    for (let i = 0; i < body.length; i += 2) {
+      const value = body[i]; body[i] = body[i + 1]; body[i + 1] = value;
+    }
+    return body.toString('utf16le');
+  }
+  if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) return bytes.subarray(3).toString('utf8');
+  try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
+  catch {
+    // Common legacy encoding for Arabic subtitle files.
+    try { return new TextDecoder('windows-1256').decode(bytes); }
+    catch { return bytes.toString('utf8'); }
+  }
+}
+
 function srtToVtt(text) {
   let out = String(text || '').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').trim() + '\n';
   if (/^WEBVTT/i.test(out)) return out;
@@ -677,7 +696,7 @@ export async function fetchSubtitleFile(source) {
       err.status = 502;
       throw err;
     }
-    text = buf.toString('utf8');
+    text = decodeSubtitleBuffer(buf);
   } else {
     text = String(await res.text());
     if (Buffer.byteLength(text, 'utf8') > 2_000_000) {
@@ -698,4 +717,4 @@ export async function fetchSubtitleFile(source) {
   return { vtt, contentType: 'text/vtt; charset=utf-8' };
 }
 
-export { normalizeLang, normalizeResult, dedupeResults, languagesFromResults, episodeMatch, parseFebboxCatalog, srtToVtt, isAllowedSubtitleDownloadUrl };
+export { normalizeLang, normalizeResult, dedupeResults, languagesFromResults, episodeMatch, parseFebboxCatalog, srtToVtt, isAllowedSubtitleDownloadUrl, decodeSubtitleBuffer };
