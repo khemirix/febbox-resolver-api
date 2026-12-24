@@ -90,7 +90,11 @@ function isAllowedFebboxSubtitleUrl(raw) {
     host === 'images.febbox.com' ||
     host === 'static.febbox.com' ||
     host === 'febbox.com' ||
-    host === 'www.febbox.com';
+    host === 'www.febbox.com' ||
+    host === 'images.febcloud.com' ||
+    host === 'static.febcloud.com' ||
+    host === 'febcloud.com' ||
+    host === 'www.febcloud.com';
   if (!allowed) return null;
   // Only subtitle-like file paths.
   if (!/\.(srt|vtt)(?:$|[?#])/i.test(u.pathname)) return null;
