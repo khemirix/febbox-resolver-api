@@ -227,7 +227,7 @@ export async function lookupFebcloudFile({ tmdbId, mediaType, season, episode })
   if (!isSupabaseConfigured()) return { configured: false, match: null };
   const id = String(tmdbId ?? '').trim();
   const mt = normalizeMediaType(mediaType);
-  if (!/^\\d{1,12}$/.test(id) || !mt) return { configured: true, match: null };
+  if (!/^\d{1,12}$/.test(id) || !mt) return { configured: true, match: null };
 
   const filters = [
     `tmdb_id=eq.${encodeURIComponent(id)}`,
@@ -237,7 +237,7 @@ export async function lookupFebcloudFile({ tmdbId, mediaType, season, episode })
   if (mt === 'tv') {
     const s = String(season ?? '').trim();
     const e = String(episode ?? '').trim();
-    if (!/^\\d{1,3}$/.test(s) || !/^\\d{1,4}$/.test(e)) return { configured: true, match: null };
+    if (!/^\d{1,3}$/.test(s) || !/^\d{1,4}$/.test(e)) return { configured: true, match: null };
     filters.push(`season_number=eq.${encodeURIComponent(s)}`);
     filters.push(`episode_number=eq.${encodeURIComponent(e)}`);
   }
