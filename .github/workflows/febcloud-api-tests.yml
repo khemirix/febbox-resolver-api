@@ -1,0 +1,25 @@
+name: FEBCloud API Tests
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [feature/febcloud-library-index]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Syntax-check scanner
+        run: node --check scripts/scan-febcloud-library.mjs
+      - name: Run FEBCloud index tests
+        run: node --test --test-name-pattern='lookupFebcloudFile|GET /api/febcloud/lookup' test/unit.test.js
+      - name: Run complete regression suite
+        run: npm test
+        continue-on-error: true

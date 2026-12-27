@@ -217,3 +217,46 @@ export async function searchSupabaseShares({ title, year, mediaType }) {
 
   return { configured: true, keys: candidateKeys };
 }
+
+
+/**
+ * Exact TMDB-ID lookup in the separately scanned FEBCloud file index.
+ * Returns one file record or null; never performs an upstream folder scan.
+ */
+export async function lookupFebcloudFile({ tmdbId, mediaType, season, episode }) {
+  if (!isSupabaseConfigured()) return { configured: false, match: null };
+  const id = String(tmdbId ?? '').trim();
+  const mt = normalizeMediaType(mediaType);
+  if (!/^\d{1,12}$/.test(id) || !mt) return { configured: true, match: null };
+
+  const filters = [
+    `tmdb_id=eq.${encodeURIComponent(id)}`,
+    `media_type=eq.${encodeURIComponent(mt)}`,
+    'select=tmdb_id,media_type,title,year,share_key,file_id,file_name,season_number,episode_number'
+  ];
+  if (mt === 'tv') {
+    const s = String(season ?? '').trim();
+    const e = String(episode ?? '').trim();
+    if (!/^\d{1,3}$/.test(s) || !/^\d{1,4}$/.test(e)) return { configured: true, match: null };
+    filters.push(`season_number=eq.${encodeURIComponent(s)}`);
+    filters.push(`episode_number=eq.${encodeURIComponent(e)}`);
+  }
+  const rows = await restGet(`/rest/v1/febcloud_library_files?${filters.join('&')}&order=scanned_at.desc&limit=1`);
+  const row = Array.isArray(rows) ? rows[0] : null;
+  if (!row || !row.share_key || !row.file_id) return { configured: true, match: null };
+  return {
+    configured: true,
+    match: {
+      tmdbId: String(row.tmdb_id),
+      mediaType: row.media_type,
+      title: row.title,
+      year: row.year == null ? '' : String(row.year),
+      shareKey: String(row.share_key),
+      fid: String(row.file_id),
+      fileName: row.file_name || '',
+      season: row.season_number,
+      episode: row.episode_number,
+      source: 'febcloud'
+    }
+  };
+}

@@ -10,7 +10,7 @@ import {
   DEFAULT_SEARCH_TIMEOUT_MS,
   search4getCandidates
 } from './search.js';
-import { searchSupabaseShares, isSupabaseConfigured } from './supabase.js';
+import { searchSupabaseShares, lookupFebcloudFile, isSupabaseConfigured } from './supabase.js';
 import { selectFirstValidShare, getCachedFileList } from './shareValidation.js';
 import {
   isShareKey,
@@ -315,6 +315,36 @@ app.get('/api/search', async (req, res) => {
       // already logged
     }
     sendError(res, error);
+  }
+});
+
+
+// Exact lookup against the pre-scanned FEBCloud index. This endpoint never
+// traverses FEBCloud folders during playback; an empty result is a normal miss.
+app.get('/api/febcloud/lookup', async (req, res) => {
+  const tmdbId = String(req.query.tmdb_id || '').trim();
+  const media = parseMediaType(req.query.type);
+  if (!/^\d{1,12}$/.test(tmdbId)) {
+    return res.status(400).json({ error: "Invalid or missing 'tmdb_id'" });
+  }
+  if (!media) {
+    return res.status(400).json({ error: "Invalid or missing 'type'; expected 'movie' or 'tv'" });
+  }
+  try {
+    const result = await lookupFebcloudFile({
+      tmdbId,
+      mediaType: media.type,
+      season: req.query.season,
+      episode: req.query.episode
+    });
+    return res.json({ source: 'febcloud', configured: result.configured, match: result.match });
+  } catch (error) {
+    logEvent('warn', 'febcloud_lookup_error', {
+      requestId: req.requestId,
+      message: safeErrorMessage(error)
+    });
+    // A failed index lookup must not block the established resolver path.
+    return res.json({ source: 'febcloud', configured: false, match: null });
   }
 });
 
