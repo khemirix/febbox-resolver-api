@@ -2,7 +2,8 @@ import FebboxAPI from '../src/FebBoxApi.js';
 import { normalizeTitleForMatch } from '../src/validation.js';
 
 const SUPABASE_URL = required('SUPABASE_URL').replace(/\/$/, '');
-const SUPABASE_KEY = required('SUPABASE_SECRET_KEY') || required('SUPABASE_SERVICE_ROLE_KEY');
+const SUPABASE_KEY = String(process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+if (!SUPABASE_KEY) throw new Error('Missing SUPABASE_SECRET_KEY or SUPABASE_SERVICE_ROLE_KEY');
 const MOVIES_SHARE = process.env.FEBCLOUD_MOVIES_SHARE || 'HVbn4ZWC';
 const TV_SHARE = process.env.FEBCLOUD_TV_SHARE || 'zvt3iF7k';
 const api = new FebboxAPI();
