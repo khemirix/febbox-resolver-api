@@ -90,7 +90,6 @@ async function upsertRows(rows) {
 }
 async function scanLibrary({ shareKey, libraryType, mediaType, catalog }) {
   console.log(`Scanning ${libraryType} share ${shareKey}`);
-  const scanStartedAt = new Date().toISOString();
   const root = await list(shareKey);
   let discovered = 0, matched = 0, unmatched = 0;
   const rows = [];
@@ -131,8 +130,8 @@ async function scanLibrary({ shareKey, libraryType, mediaType, catalog }) {
           title: media.title,
           year: media.year == null ? year : Number(media.year),
           share_key: shareKey,
-          folder_id: Number(fid(titleFolder)),
-          file_id: Number(fileId),
+          folder_id: String(fid(titleFolder)),
+          file_id: String(fileId),
           file_name: name(item.file),
           file_size: Number(item.file.file_size) || null,
           season_number: item.season,
@@ -144,9 +143,6 @@ async function scanLibrary({ shareKey, libraryType, mediaType, catalog }) {
     }
   }
   await upsertRows(rows);
-  // Remove stale rows for this share only after the full traversal and upsert succeeded.
-  await supabase('/rest/v1/febcloud_library_files?share_key=eq.' + encodeURIComponent(shareKey) +
-    '&scanned_at=lt.' + encodeURIComponent(scanStartedAt), { method: 'DELETE', headers: { Prefer: 'return=minimal' } });
   console.log(`${libraryType}: matched folders=${matched}, unmatched folders=${unmatched}, video files indexed=${discovered}`);
   return { matched, unmatched, discovered };
 }
