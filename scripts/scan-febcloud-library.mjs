@@ -71,7 +71,8 @@ async function loadCatalog() {
   return byKey;
 }
 function matchTitle(catalog, mediaType, year, title) {
-  const normalized = normalizeTitleForMatch(title);
+  const cleanedTitle = String(title || '').replace(/\\s*\\((?:19|20)\\d{2}\\)\\s*$/, '').trim();
+  const normalized = normalizeTitleForMatch(cleanedTitle);
   if (!normalized) return null;
   return catalog.get([mediaType, String(year), normalized].join('|')) ||
     catalog.get([mediaType, '', normalized].join('|')) || null;
@@ -89,6 +90,7 @@ async function upsertRows(rows) {
 }
 async function scanLibrary({ shareKey, libraryType, mediaType, catalog }) {
   console.log(`Scanning ${libraryType} share ${shareKey}`);
+  const scanStartedAt = new Date().toISOString();
   const root = await list(shareKey);
   let discovered = 0, matched = 0, unmatched = 0;
   const rows = [];
@@ -142,6 +144,9 @@ async function scanLibrary({ shareKey, libraryType, mediaType, catalog }) {
     }
   }
   await upsertRows(rows);
+  // Remove stale rows for this share only after the full traversal and upsert succeeded.
+  await supabase('/rest/v1/febcloud_library_files?share_key=eq.' + encodeURIComponent(shareKey) +
+    '&scanned_at=lt.' + encodeURIComponent(scanStartedAt), { method: 'DELETE', headers: { Prefer: 'return=minimal' } });
   console.log(`${libraryType}: matched folders=${matched}, unmatched folders=${unmatched}, video files indexed=${discovered}`);
   return { matched, unmatched, discovered };
 }
