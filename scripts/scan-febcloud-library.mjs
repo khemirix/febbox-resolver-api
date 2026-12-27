@@ -71,7 +71,7 @@ async function loadCatalog() {
   return byKey;
 }
 function matchTitle(catalog, mediaType, year, title) {
-  const cleanedTitle = String(title || '').replace(/\\s*\\((?:19|20)\\d{2}\\)\\s*$/, '').trim();
+  const cleanedTitle = String(title || '').replace(/\s*\\((?:19|20)\d{2}\\)\s*$/, '').trim();
   const normalized = normalizeTitleForMatch(cleanedTitle);
   if (!normalized) return null;
   return catalog.get([mediaType, String(year), normalized].join('|')) ||
