@@ -1,0 +1,34 @@
+name: FEBCloud Library Scanner
+
+on:
+  schedule:
+    - cron: '17 */8 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: febcloud-library-scan
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Scan and index FEBCloud libraries
+        env:
+          FEBBOX_SESSION_COOKIE: ${{ secrets.FEBBOX_SESSION_COOKIE }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          FEBCLOUD_MOVIES_SHARE: HVbn4ZWC
+          FEBCLOUD_TV_SHARE: zvt3iF7k
+        run: node scripts/scan-febcloud-library.mjs
