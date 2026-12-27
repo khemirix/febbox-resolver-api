@@ -10,6 +10,7 @@ import {
 } from '../src/SubtitlesAPI.js';
 import { buildSearchQuery, extractShareKey, findShareKey, search4getCandidates } from '../src/search.js';
 import { clearValidationCache } from '../src/shareValidation.js';
+import { isAllowedFebboxSubtitleUrl } from '../src/FebboxSubtitles.js';
 import { buildSupabaseAuthHeaders, formatSupabaseHttpError, isSupabaseSecretApiKey, readSupabaseErrorDetails, searchSupabaseShares, lookupFebcloudFile } from '../src/supabase.js';
 import {
   isShareKey,
