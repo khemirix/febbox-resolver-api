@@ -324,7 +324,7 @@ app.get('/api/search', async (req, res) => {
 app.get('/api/febcloud/lookup', async (req, res) => {
   const tmdbId = String(req.query.tmdb_id || '').trim();
   const media = parseMediaType(req.query.type);
-  if (!/^\\d{1,12}$/.test(tmdbId)) {
+  if (!/^\d{1,12}$/.test(tmdbId)) {
     return res.status(400).json({ error: "Invalid or missing 'tmdb_id'" });
   }
   if (!media) {
