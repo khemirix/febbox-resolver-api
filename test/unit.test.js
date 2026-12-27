@@ -10,7 +10,7 @@ import {
 } from '../src/SubtitlesAPI.js';
 import { buildSearchQuery, extractShareKey, findShareKey, search4getCandidates } from '../src/search.js';
 import { clearValidationCache } from '../src/shareValidation.js';
-import { buildSupabaseAuthHeaders, formatSupabaseHttpError, isSupabaseSecretApiKey, readSupabaseErrorDetails, searchSupabaseShares } from '../src/supabase.js';
+import { buildSupabaseAuthHeaders, formatSupabaseHttpError, isSupabaseSecretApiKey, readSupabaseErrorDetails, searchSupabaseShares, lookupFebcloudFile } from '../src/supabase.js';
 import {
   isShareKey,
   normalizeTitle,
@@ -1809,4 +1809,49 @@ test('FebBox subtitle discovery works with fid/shareKey even when IMDb is unavai
     configureSubtitleService({});
     __clearSubtitleCachesForTests();
   }
+});
+
+
+test('lookupFebcloudFile finds a movie by exact TMDB id without folder traversal', async () => {
+  process.env.SUPABASE_URL = 'https://test.supabase.co';
+  process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-key';
+  mockSupabaseFetch((url) => {
+    assert.equal(url.pathname, '/rest/v1/febcloud_library_files');
+    assert.equal(url.searchParams.get('tmdb_id'), 'eq.603');
+    assert.equal(url.searchParams.get('media_type'), 'eq.movie');
+    return jsonResponse([{
+      tmdb_id: 603, media_type: 'movie', title: 'The Matrix', year: 1999,
+      share_key: 'MOVIEKEY', file_id: 12345, file_name: 'The.Matrix.mkv'
+    }]);
+  });
+  const result = await lookupFebcloudFile({ tmdbId: 603, mediaType: 'movie' });
+  assert.equal(result.match.shareKey, 'MOVIEKEY');
+  assert.equal(result.match.fid, '12345');
+  assert.equal(result.match.source, 'febcloud');
+});
+
+test('lookupFebcloudFile requires exact season and episode for TV', async () => {
+  process.env.SUPABASE_URL = 'https://test.supabase.co';
+  process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-key';
+  mockSupabaseFetch((url) => {
+    assert.equal(url.searchParams.get('tmdb_id'), 'eq.1399');
+    assert.equal(url.searchParams.get('media_type'), 'eq.tv');
+    assert.equal(url.searchParams.get('season_number'), 'eq.2');
+    assert.equal(url.searchParams.get('episode_number'), 'eq.4');
+    return jsonResponse([{
+      tmdb_id: 1399, media_type: 'tv', title: 'Game of Thrones',
+      share_key: 'TVKEY', file_id: 456, file_name: 'S02E04.mkv',
+      season_number: 2, episode_number: 4
+    }]);
+  });
+  const result = await lookupFebcloudFile({ tmdbId: 1399, mediaType: 'tv', season: 2, episode: 4 });
+  assert.equal(result.match.shareKey, 'TVKEY');
+  assert.equal(result.match.fid, '456');
+});
+
+test('GET /api/febcloud/lookup returns a clean miss when the index is not configured', async () => {
+  const { status, body } = await getJson('/api/febcloud/lookup?tmdb_id=603&type=movie');
+  assert.equal(status, 200);
+  assert.equal(body.source, 'febcloud');
+  assert.equal(body.match, null);
 });
