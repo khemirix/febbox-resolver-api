@@ -10,7 +10,7 @@ import {
 } from '../src/SubtitlesAPI.js';
 import { buildSearchQuery, extractShareKey, findShareKey, search4getCandidates } from '../src/search.js';
 import { clearValidationCache } from '../src/shareValidation.js';
-import { buildSupabaseAuthHeaders, formatSupabaseHttpError, isSupabaseSecretApiKey, readSupabaseErrorDetails, searchSupabaseShares } from '../src/supabase.js';
+import { buildSupabaseAuthHeaders, formatSupabaseHttpError, isSupabaseSecretApiKey, readSupabaseErrorDetails, searchFebcloudLibraryFiles, searchSupabaseShares } from '../src/supabase.js';
 import {
   isShareKey,
   normalizeTitle,
@@ -340,6 +340,60 @@ test('buildSupabaseAuthHeaders preserves Bearer for legacy JWT keys', () => {
   assert.equal(isSupabaseSecretApiKey(jwt), false);
 });
 
+test('searchFebcloudLibraryFiles queries exact TMDB ID and media type and returns indexed file metadata', async () => {
+  process.env.SUPABASE_URL = 'https://test.supabase.co';
+  process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-key';
+  mockSupabaseFetch((url) => {
+    assert.equal(url.pathname, '/rest/v1/febcloud_library_files');
+    assert.equal(url.searchParams.get('tmdb_id'), 'eq.39254');
+    assert.equal(url.searchParams.get('media_type'), 'eq.tv');
+    assert.equal(url.searchParams.get('season_number'), 'eq.2');
+    assert.equal(url.searchParams.get('episode_number'), 'eq.4');
+    return jsonResponse([{ tmdb_id: 39254, media_type: 'tv', title: 'Example Show', year: 2020, share_key: 'INDEXKEY1', file_id: 445566, file_name: 'Example.Show.S02E04.mkv', season_number: 2, episode_number: 4 }]);
+  });
+  const result = await searchFebcloudLibraryFiles({ tmdbId: '39254', mediaType: 'tv', season: 2, episode: 4 });
+  assert.equal(result.configured, true);
+  assert.equal(result.files.length, 1);
+  assert.equal(result.files[0].share_key, 'INDEXKEY1');
+  assert.equal(result.files[0].file_id, 445566);
+});
+
+test('searchFebcloudLibraryFiles returns no rows for invalid TMDB IDs without querying Supabase', async () => {
+  process.env.SUPABASE_URL = 'https://test.supabase.co';
+  process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-key';
+  let calls = 0;
+  mockSupabaseFetch(() => { calls++; return jsonResponse([]); });
+  const result = await searchFebcloudLibraryFiles({ tmdbId: 'not-a-number', mediaType: 'movie' });
+  assert.deepEqual(result, { configured: true, files: [] });
+  assert.equal(calls, 0);
+});
+
+test('GET /api/search checks FEBCloud indexed files before legacy Supabase and 4get', async () => {
+  process.env.SUPABASE_URL = 'https://test.supabase.co';
+  process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-key';
+  let tableCalls = 0;
+  let legacyCalls = 0;
+  let fourGetCalls = 0;
+  globalThis.fetch = async (url, opts) => {
+    const u = new URL(String(url));
+    if (u.pathname === '/rest/v1/febcloud_library_files') {
+      tableCalls++;
+      assert.equal(u.searchParams.get('tmdb_id'), 'eq.39254');
+      assert.equal(u.searchParams.get('media_type'), 'eq.movie');
+      return jsonResponse([{ tmdb_id: 39254, media_type: 'movie', title: 'Real Steel', year: 2011, share_key: 'INDEXKEY1', file_id: 778899, file_name: 'Real.Steel.2011.1080p.mkv' }]);
+    }
+    if (u.pathname === '/rest/v1/movies' || u.pathname === '/rest/v1/febbox_shares') { legacyCalls++; return jsonResponse([]); }
+    if (u.startsWith('http://127.0.0.1')) return realFetch(url, opts);
+    if (u.href.includes('/api/v1/web')) { fourGetCalls++; return jsonResponse({ status: 'ok', web: [] }); }
+    return realFetch(url, opts);
+  };
+  const result = await getJson('/api/search?type=movie&title=Real%20Steel&year=2011&tmdb_id=39254');
+  assert.equal(result.status, 200);
+  assert.deepEqual(result.body.list[0], { id: 'INDEXKEY1', mid: 'INDEXKEY1', title: 'Real Steel', year: '2011', box_type: 1, fid: '778899', file_name: 'Real.Steel.2011.1080p.mkv', season_number: null, episode_number: null });
+  assert.equal(tableCalls, 1);
+  assert.equal(legacyCalls, 0);
+  assert.equal(fourGetCalls, 0);
+});
 test('searchSupabaseShares returns [] when not configured', async () => {
   delete process.env.SUPABASE_URL;
   delete process.env.SUPABASE_SECRET_KEY;
