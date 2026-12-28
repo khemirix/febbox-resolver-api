@@ -2,7 +2,7 @@
  * Server-side Supabase lookup for matched FebBox shares.
  *
  * Uses Supabase REST API with a server-side key (service role preferred).
- * Reads only from public.movies + public.febbox_shares (confident TMDB matches).
+ * Reads the FEBCloud file index first, then the legacy movies + febbox_shares catalog.
  * Never logs or exposes credentials.
  */
 
@@ -144,6 +144,34 @@ function normalizeMediaType(mediaType) {
   return null;
 }
 
+/**
+ * Search the FEBCloud index by exact TMDB ID and media type.
+ * Returns indexed file metadata in deterministic playback order.
+ */
+export async function searchFebcloudLibraryFiles({ tmdbId, mediaType, season, episode }) {
+  if (!isSupabaseConfigured()) return { configured: false, files: [] };
+  const id = String(tmdbId ?? '').trim();
+  const mt = normalizeMediaType(mediaType);
+  if (!/^\\d+$/.test(id) || BigInt(id) <= 0n || !mt) return { configured: true, files: [] };
+  const filters = [`tmdb_id=eq.${encodeURIComponent(id)}`, `media_type=eq.${encodeURIComponent(mt)}`];
+  if (mt === 'tv' && Number.isInteger(Number(season)) && Number(season) > 0) filters.push(`season_number=eq.${Number(season)}`);
+  if (mt === 'tv' && Number.isInteger(Number(episode)) && Number(episode) > 0) filters.push(`episode_number=eq.${Number(episode)}`);
+  const path = `/rest/v1/febcloud_library_files?select=tmdb_id,media_type,title,year,share_key,folder_id,file_id,file_name,file_size,season_number,episode_number,library_type,scanned_at&${filters.join('&')}&order=season_number.asc.nullsfirst,episode_number.asc.nullsfirst,scanned_at.desc&limit=100`;
+  const rows = await restGet(path);
+  if (!Array.isArray(rows)) return { configured: true, files: [] };
+  const seen = new Set();
+  const files = [];
+  for (const row of rows) {
+    if (!row || typeof row.share_key !== 'string' || !row.share_key.trim()) continue;
+    const fileId = String(row.file_id ?? '');
+    if (!/^\\d+$/.test(fileId) || BigInt(fileId) <= 0n) continue;
+    const key = row.share_key.trim() + ':' + fileId;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    files.push({ ...row, share_key: row.share_key.trim() });
+  }
+  return { configured: true, files };
+}
 /**
  * Search Supabase for FebBox share keys matching a title/year/type.
  * Returns an array of candidate share keys (strings) in preference order.
