@@ -964,9 +964,10 @@ test('GET /api/search: empty share (no files) and share without video files are 
   process.env.SUPABASE_ANON_KEY = '';
   const calls = [];
 
-  stubFebboxFileList(async (shareKey) => {
+  stubFebboxFileList(async (shareKey, parentId) => {
     calls.push(shareKey);
     if (shareKey === 'EMPTY') return [];
+    if (shareKey === 'NOVIDEO' && Number(parentId) > 0) return [];
     if (shareKey === 'NOVIDEO') return [
       { fid: 1, is_dir: 1, file_name: 'Season 1' }, // dir only
       { fid: 0, is_dir: 0, file_name: 'readme.txt' } // fid 0 / not usable
