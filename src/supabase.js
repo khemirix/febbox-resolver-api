@@ -152,7 +152,7 @@ export async function searchFebcloudLibraryFiles({ tmdbId, mediaType, season, ep
   if (!isSupabaseConfigured()) return { configured: false, files: [] };
   const id = String(tmdbId ?? '').trim();
   const mt = normalizeMediaType(mediaType);
-  if (!/^\\d+$/.test(id) || BigInt(id) <= 0n || !mt) return { configured: true, files: [] };
+  if (!/^\d+$/.test(id) || BigInt(id) <= 0n || !mt) return { configured: true, files: [] };
   const filters = [`tmdb_id=eq.${encodeURIComponent(id)}`, `media_type=eq.${encodeURIComponent(mt)}`];
   if (mt === 'tv' && Number.isInteger(Number(season)) && Number(season) > 0) filters.push(`season_number=eq.${Number(season)}`);
   if (mt === 'tv' && Number.isInteger(Number(episode)) && Number(episode) > 0) filters.push(`episode_number=eq.${Number(episode)}`);
@@ -164,7 +164,7 @@ export async function searchFebcloudLibraryFiles({ tmdbId, mediaType, season, ep
   for (const row of rows) {
     if (!row || typeof row.share_key !== 'string' || !row.share_key.trim()) continue;
     const fileId = String(row.file_id ?? '');
-    if (!/^\\d+$/.test(fileId) || BigInt(fileId) <= 0n) continue;
+    if (!/^\d+$/.test(fileId) || BigInt(fileId) <= 0n) continue;
     const key = row.share_key.trim() + ':' + fileId;
     if (seen.has(key)) continue;
     seen.add(key);
