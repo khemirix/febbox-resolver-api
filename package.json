@@ -6,7 +6,7 @@
   "main": "src/server.js",
   "scripts": {
     "start": "node src/server.js",
-    "test": "node --test test/unit.test.js",
+    "test": "node --test --test-concurrency=1 test/unit.test.js",
     "test:live": "node scripts/live-flow.mjs"
   },
   "engines": {

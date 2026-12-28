@@ -11,6 +11,7 @@ import {
 import { buildSearchQuery, extractShareKey, findShareKey, search4getCandidates } from '../src/search.js';
 import { clearValidationCache } from '../src/shareValidation.js';
 import { buildSupabaseAuthHeaders, formatSupabaseHttpError, isSupabaseSecretApiKey, readSupabaseErrorDetails, searchFebcloudLibraryFiles, searchSupabaseShares } from '../src/supabase.js';
+import { isAllowedFebboxSubtitleUrl } from '../src/FebboxSubtitles.js';
 import {
   isShareKey,
   normalizeTitle,
@@ -45,6 +46,7 @@ afterEach(() => {
   delete process.env.SUPABASE_SERVICE_ROLE_KEY;
   delete process.env.SUPABASE_KEY;
   delete process.env.SUPABASE_ANON_KEY;
+  delete process.env.SEARCH_SERVICE_URL;
   // restore febboxAPI methods if a test stubbed them
   if (febboxAPI.__originalGetFileList) {
     febboxAPI.getFileList = febboxAPI.__originalGetFileList;
@@ -389,7 +391,7 @@ test('GET /api/search checks FEBCloud indexed files before legacy Supabase and 4
   };
   const result = await getJson('/api/search?type=movie&title=Real%20Steel&year=2011&tmdb_id=39254');
   assert.equal(result.status, 200);
-  assert.deepEqual(result.body.list[0], { id: 'INDEXKEY1', mid: 'INDEXKEY1', title: 'Real Steel', year: '2011', box_type: 1, fid: '778899', file_name: 'Real.Steel.2011.1080p.mkv', season_number: null, episode_number: null });
+  assert.deepEqual(result.body.list[0], { id: 'INDEXKEY1', mid: 'INDEXKEY1', title: 'Real Steel', year: '2011', box_type: 1, fid: '778899', file_name: 'Real.Steel.2011.1080p.mkv', file_size: 0, season_number: null, episode_number: null });
   assert.equal(tableCalls, 1);
   assert.equal(legacyCalls, 0);
   assert.equal(fourGetCalls, 0);
@@ -954,44 +956,43 @@ test('GET /api/search: ignores invalid domains/malformed URLs and uses valid feb
 });
 
 test('GET /api/search: empty share (no files) and share without video files are skipped', async () => {
-  delete process.env.SUPABASE_URL;
-  delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+  // Explicitly disable Supabase so CI secrets cannot change the 4get fallback.
+  process.env.SUPABASE_URL = '';
+  process.env.SUPABASE_SECRET_KEY = '';
+  process.env.SUPABASE_SERVICE_ROLE_KEY = '';
+  process.env.SUPABASE_KEY = '';
+  process.env.SUPABASE_ANON_KEY = '';
   const calls = [];
 
-  stubFebboxFileList(async (shareKey) => {
+  stubFebboxFileList(async (shareKey, parentId) => {
     calls.push(shareKey);
     if (shareKey === 'EMPTY') return [];
+    if (shareKey === 'NOVIDEO' && Number(parentId) > 0) return [];
     if (shareKey === 'NOVIDEO') return [
       { fid: 1, is_dir: 1, file_name: 'Season 1' }, // dir only
       { fid: 0, is_dir: 0, file_name: 'readme.txt' } // fid 0 / not usable
     ];
     if (shareKey === 'HASVIDEO') return [
       { fid: 1, is_dir: 1, file_name: 'Extras' },
-      { fid: 22, is_dir: 0, file_name: 'Episode.01.mkv' }
+      { fid: 22, is_dir: 0, file_name: 'Episode 01.mkv' }
     ];
     throw new Error('unexpected ' + shareKey);
   });
 
-  globalThis.fetch = async (url, opts) => {
-    const u = String(url);
-    if (u.startsWith('http://127.0.0.1') || u.startsWith('http://localhost')) return realFetch(url, opts);
-    if (u.includes('/api/v1/web')) {
-      return jsonResponse({
-        status: 'ok',
-        web: [
-          { url: 'https://www.febbox.com/share/EMPTY' },
-          { url: 'https://www.febbox.com/share/NOVIDEO' },
-          { url: 'https://www.febbox.com/share/HASVIDEO' }
-        ]
-      });
-    }
-    return realFetch(url, opts);
-  };
-
-  const res = await getJson('/api/search?type=tv&title=Show&year=2021');
+  const res = await withFakeSearch({
+    status: 'ok',
+    web: [
+      { url: 'https://www.febbox.com/share/EMPTY' },
+      { url: 'https://www.febbox.com/share/NOVIDEO' },
+      { url: 'https://www.febbox.com/share/HASVIDEO' }
+    ]
+  }, async (serviceUrl) => {
+    process.env.SEARCH_SERVICE_URL = serviceUrl;
+    return await getJson('/api/search?type=tv&title=Show&year=2021');
+  });
   assert.equal(res.status, 200);
   assert.equal(res.body.list[0].id, 'HASVIDEO');
-  assert.deepEqual(calls, ['EMPTY', 'NOVIDEO', 'HASVIDEO']);
+  assert.deepEqual(calls, ['EMPTY', 'NOVIDEO', 'NOVIDEO', 'HASVIDEO']);
 });
 
 test('GET /api/search: movie and TV type are preserved in response and used for supabase filter', async () => {
@@ -1268,50 +1269,51 @@ test('GET /api/search: Supabase HTTP error falls back to 4get (no 500)', async (
 
 
 // ---------------- Subtitles: multilingual discovery ----------------
-test('normalizeLang handles common and unknown-but-valid codes', () => {
+test('normalizeLang accepts only Arabic, English, Polish and Spanish aliases', () => {
   assert.deepEqual(normalizeLang('ar'), { code: 'ar', name: 'Arabic' });
-  assert.equal(normalizeLang('pt-BR').code, 'pt-br');
-  assert.equal(normalizeLang('in').code, 'id');
-  assert.equal(normalizeLang('kr').code, 'ko');
-  assert.equal(normalizeLang('zu').code, 'zu');
+  assert.equal(normalizeLang('ara').code, 'ar');
+  assert.equal(normalizeLang('English').code, 'en');
+  assert.equal(normalizeLang('pl-PL').code, 'pl');
+  assert.equal(normalizeLang('spa').code, 'es');
+  assert.equal(normalizeLang('fr'), null);
+  assert.equal(normalizeLang('zu'), null);
   assert.equal(normalizeLang('not a code'), null);
-  assert.equal(normalizeLang({ code: 'de', name: 'German', nativeName: 'Deutsch' }).nativeName, 'Deutsch');
 });
 
 test('normalizeResult requires provider, language and allowed https URL', () => {
   const ok = normalizeResult({
-    id: '1', provider: 'mysubs', lang: 'fr', languageName: 'French',
+    id: '1', provider: 'mysubs', lang: 'pl', languageName: 'Polish',
     name: 'Film.FR.srt', format: 'srt',
     directUrl: 'https://www.mysubs.org/s/1.vtt'
   });
   assert.ok(ok);
-  assert.equal(ok.lang, 'fr');
+  assert.equal(ok.lang, 'pl');
   assert.equal(ok.format, 'vtt');
   assert.ok(ok.url.startsWith('/api/subtitles/file?url='));
-  assert.equal(normalizeResult({ provider: 'mysubs', lang: 'fr', directUrl: 'http://evil.example/x.srt' }), null);
-  assert.equal(normalizeResult({ provider: 'mysubs', lang: 'fr', directUrl: 'https://localhost/x.srt' }), null);
-  assert.equal(normalizeResult({ provider: '', lang: 'fr', directUrl: 'https://www.mysubs.org/s/1.vtt' }), null);
+  assert.equal(normalizeResult({ provider: 'mysubs', lang: 'pl', directUrl: 'http://evil.example/x.srt' }), null);
+  assert.equal(normalizeResult({ provider: 'mysubs', lang: 'pl', directUrl: 'https://localhost/x.srt' }), null);
+  assert.equal(normalizeResult({ provider: '', lang: 'pl', directUrl: 'https://www.mysubs.org/s/1.vtt' }), null);
 });
 
 test('languages derive only from valid results with counts', () => {
   const results = [
     normalizeResult({ id: 'a', provider: 'mysubs', lang: 'ar', directUrl: 'https://www.mysubs.org/s/a.srt' }),
-    normalizeResult({ id: 'b', provider: 'subtitles-website', lang: 'fr', directUrl: 'https://subtitles.website/strapi/uploads/b.srt' }),
-    normalizeResult({ id: 'c', provider: 'mysubs', lang: 'fr', directUrl: 'https://www.mysubs.org/s/c.srt' }),
-    normalizeResult({ id: 'd', provider: 'subtitles-website', lang: 'zu', directUrl: 'https://subtitles.website/strapi/uploads/d.srt' })
+    normalizeResult({ id: 'b', provider: 'subtitles-website', lang: 'pl', directUrl: 'https://subtitles.website/strapi/uploads/b.srt' }),
+    normalizeResult({ id: 'c', provider: 'mysubs', lang: 'pl', directUrl: 'https://www.mysubs.org/s/c.srt' }),
+    normalizeResult({ id: 'd', provider: 'subtitles-website', lang: 'fr', directUrl: 'https://subtitles.website/strapi/uploads/d.srt' })
   ].filter(Boolean);
   const langs = languagesFromResults(results, [{ code: 'en', name: 'English' }]);
   const byCode = Object.fromEntries(langs.map((l) => [l.code, l]));
-  assert.equal(byCode.fr.count, 2);
+  assert.equal(byCode.pl.count, 2);
   assert.equal(byCode.ar.count, 1);
-  assert.equal(byCode.zu.count, 1);
+  assert.equal(byCode.fr, undefined);
   assert.equal(byCode.en, undefined, 'server languages without results are excluded');
 });
 
 test('dedupe keeps different releases and languages', () => {
   const a = normalizeResult({ id: '1', provider: 'mysubs', lang: 'ar', name: 'A', directUrl: 'https://www.mysubs.org/s/a.srt' });
   const b = normalizeResult({ id: '2', provider: 'mysubs', lang: 'ar', name: 'B', directUrl: 'https://www.mysubs.org/s/b.srt' });
-  const c = normalizeResult({ id: '3', provider: 'mysubs', lang: 'fr', name: 'A', directUrl: 'https://www.mysubs.org/s/a.srt' });
+  const c = normalizeResult({ id: '3', provider: 'mysubs', lang: 'pl', name: 'A', directUrl: 'https://www.mysubs.org/s/a.srt' });
   assert.equal(dedupeResults([a, a, b, c]).length, 3);
 });
 
@@ -1323,8 +1325,8 @@ test('episodeMatch matches exact season/episode only', () => {
 });
 
 test('parseFebboxCatalog extracts verified data-lang language catalog', () => {
-  const langs = parseFebboxCatalog('<p class="lang" data-lang="ar">Arabic</p><p class="lang" data-lang="fr">French</p>');
-  assert.deepEqual(langs.map((l) => l.code), ['ar', 'fr']);
+  const langs = parseFebboxCatalog('<p class="lang" data-lang="ar">Arabic</p><p class="lang" data-lang="pl">Polish</p><p class="lang" data-lang="fr">French</p>');
+  assert.deepEqual(langs.map((l) => l.code), ['ar', 'pl']);
 });
 
 test('SRT to VTT conversion and URL allowlist', () => {
@@ -1342,12 +1344,12 @@ test('searchSubtitles aggregates multilingual results and survives a failing pro
   globalThis.fetch = async (url, opts) => {
     const u = new URL(String(url));
     if (u.hostname === 'www.febbox.com') {
-      return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => JSON.stringify({ code: 1, data: { html3: '<p data-lang="ar">Arabic</p><p data-lang="fr">French</p>' } }) };
+      return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => JSON.stringify({ code: 1, data: { html3: '<p data-lang="ar">Arabic</p><p data-lang="pl">Polish</p>' } }) };
     }
     if (u.hostname === 'www.mysubs.org') {
       return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => JSON.stringify({ data: [
         { id: 1, language: { code: 'ar', name: 'Arabic' }, file: { name: 'Film.ar.srt' }, urls: { vtt: 'https://www.mysubs.org/s/ar.vtt' } },
-        { id: 2, language: { code: 'fr', name: 'French' }, file: { name: 'Film.fr.srt' }, urls: { vtt: 'https://www.mysubs.org/s/fr.vtt' } }
+        { id: 2, language: { code: 'pl', name: 'Polish' }, file: { name: 'Film.pl.srt' }, urls: { vtt: 'https://www.mysubs.org/s/pl.vtt' } }
       ] }) };
     }
     if (u.hostname === 'subtitles.website') {
@@ -1361,7 +1363,7 @@ test('searchSubtitles aggregates multilingual results and survives a failing pro
   assert.ok(data.results.length >= 1);
   const codes = data.languages.map((l) => l.code);
   assert.ok(codes.includes('ar'));
-  assert.ok(codes.includes('fr'));
+  assert.ok(codes.includes('pl'));
   assert.ok(data.errors.some((e) => e.source === 'subtitles-website'));
   assert.ok(data.results.every((r) => r.url && r.lang && r.provider));
 });
@@ -1395,7 +1397,7 @@ test('removed keyed providers and their download hosts are not used', async () =
       return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => JSON.stringify({ data: [{ id: 1, language: { code: 'en', name: 'English' }, file: { name: 'Film.en.srt' }, urls: { vtt: 'https://www.mysubs.org/s/en.vtt' } }] }) };
     }
     if (u.hostname === 'subtitles.website') {
-      return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => JSON.stringify({ data: [{ id: 2, language: { code: 'fr', name: 'French' }, release: 'Film.FR', download_url: '/uploads/fr.vtt' }] }) };
+      return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => JSON.stringify({ data: [{ id: 2, language: { code: 'pl', name: 'Polish' }, release: 'Film.PL', download_url: '/uploads/pl.vtt' }] }) };
     }
     if (u.hostname === 'www.febbox.com') {
       return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => JSON.stringify({ code: 1, data: { html3: '' } }) };
@@ -1409,7 +1411,7 @@ test('removed keyed providers and their download hosts are not used', async () =
       const providers = new Set(data.results.map((r) => r.provider));
       assert.deepEqual([...providers].sort(), ['mysubs', 'subtitles-website']);
       const langs = Object.fromEntries(data.languages.map((l) => [l.code, l.count]));
-      assert.deepEqual(langs, { en: 1, fr: 1 });
+      assert.deepEqual(langs, { en: 1, pl: 1 });
       assert.equal(data.errors.length, 0);
     }
   } finally {
@@ -1463,7 +1465,7 @@ test('both working providers merge multilingual results with exact language coun
       return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => JSON.stringify({ data: [
         { id: 3, language: { code: 'es', name: 'Spanish' }, release: 'Film.ES.one', download_url: '/uploads/es1.srt' },
         { id: 4, language: { code: 'es', name: 'Spanish' }, release: 'Film.ES.two', download_url: '/uploads/es2.vtt' },
-        { id: 5, language: { code: 'fr', name: 'French' }, release: 'Film.FR', download_url: '/uploads/fr.vtt' }
+        { id: 5, language: { code: 'pl', name: 'Polish' }, release: 'Film.PL', download_url: '/uploads/pl.vtt' }
       ] }) };
     }
     return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => JSON.stringify({ data: [] }) };
@@ -1473,7 +1475,7 @@ test('both working providers merge multilingual results with exact language coun
     assert.equal(data.results.length, 5);
     assert.equal(data.errors.length, 0);
     const langs = Object.fromEntries(data.languages.map((l) => [l.code, l.count]));
-    assert.deepEqual(langs, { en: 1, ar: 1, es: 2, fr: 1 });
+    assert.deepEqual(langs, { en: 1, ar: 1, es: 2, pl: 1 });
     assert.equal(data.languages.reduce((sum, l) => sum + l.count, 0), data.results.length);
     assert.deepEqual(new Set(data.results.map((r) => r.provider)), new Set(['mysubs', 'subtitles-website']));
   } finally {
@@ -1490,7 +1492,7 @@ test('a title-specific provider 404 does not drop the other working provider', a
     }
     if (u.hostname === 'subtitles.website') {
       return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => JSON.stringify({ data: [
-        { id: 9, language: { code: 'de', name: 'German' }, release: 'Film.DE', download_url: '/uploads/de.vtt' }
+        { id: 9, language: { code: 'pl', name: 'Polish' }, release: 'Film.PL', download_url: '/uploads/pl.vtt' }
       ] }) };
     }
     return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => '{}' };
@@ -1499,7 +1501,7 @@ test('a title-specific provider 404 does not drop the other working provider', a
     const data = await searchSubtitles({ imdbId: 'tt7200002', type: 'movie', provider: 'auto' });
     assert.equal(data.results.length, 1);
     assert.equal(data.results[0].provider, 'subtitles-website');
-    assert.equal(data.results[0].lang, 'de');
+    assert.equal(data.results[0].lang, 'pl');
     assert.ok(data.errors.some((e) => e.source === 'mysubs' && e.message.includes('404')));
     assert.ok(!JSON.stringify(data.errors).match(/subdl|wyzie|opensubtitles/i));
   } finally {
@@ -1519,6 +1521,9 @@ test('FebBox provider parses real SRT URLs and returns them before external prov
       const html = `<!doctype html><html><body><ul>
         <li data-sid="1684571" data-lang="ar" data-language="Arabic" data-url="https://images.febbox.com/subtilte/tt0133093.ar.srt">Arabic</li>
         <li data-sid="1684572" data-lang="en" data-language="English" data-url="https://images.febbox.com/subtilte/tt0133093.en.srt">English</li>
+        <li data-sid="1684573" data-lang="pl" data-language="Polish" data-url="https://images.febbox.com/subtilte/tt0133093.pl.srt">Polish</li>
+        <li data-sid="1684574" data-lang="es" data-language="Spanish" data-url="https://images.febbox.com/subtilte/tt0133093.es.srt">Spanish</li>
+        <li data-sid="1684575" data-lang="fr" data-language="French" data-url="https://images.febbox.com/subtilte/tt0133093.fr.srt">French</li>
       </ul></body></html>`;
       return { ok: true, status: 200, headers: { get: () => 'text/html' }, text: async () => html };
     }
@@ -1536,6 +1541,9 @@ test('FebBox provider parses real SRT URLs and returns them before external prov
     assert.ok(Array.isArray(data.results));
     assert.equal(data.results[0].provider, 'febbox');
     assert.ok(data.results.some(r => r.provider === 'febbox' && r.lang === 'ar'));
+    assert.ok(data.results.some(r => r.provider === 'febbox' && r.lang === 'pl'));
+    assert.ok(data.results.some(r => r.provider === 'febbox' && r.lang === 'es'));
+    assert.ok(!data.results.some(r => r.lang === 'fr'), 'unsupported languages are filtered');
     assert.ok(data.results.some(r => r.provider === 'mysubs'));
     const firstNonFeb = data.results.findIndex(r => r.provider !== 'febbox');
     const lastFeb = data.results.map((r,i)=>r.provider==='febbox'?i:-1).filter(i=>i>=0).pop();

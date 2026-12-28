@@ -18,17 +18,14 @@ function cleanText(value, max = 200) {
 function normalizeLangCode(input) {
   const raw = cleanText(input, 20).toLowerCase().replace(/_/g, '-');
   if (!raw) return '';
-  const map = {
-    pb: 'pt-br', 'pt-br': 'pt-br', br: 'pt-br',
-    'zh-cn': 'zh-cn', 'zh-hans': 'zh-cn', cn: 'zh-cn',
-    'zh-tw': 'zh-tw', 'zh-hant': 'zh-tw',
-    he: 'he', iw: 'he', nb: 'no', nn: 'no',
-    kr: 'ko', ua: 'uk', cz: 'cs', gr: 'el',
-    jp: 'ja', in: 'id'
+  const aliases = {
+    ara: 'ar', arabic: 'ar',
+    eng: 'en', english: 'en',
+    pol: 'pl', polish: 'pl',
+    spa: 'es', spanish: 'es'
   };
-  if (map[raw]) return map[raw];
-  const m = raw.match(/^[a-z]{2,3}(?:-[a-z0-9]{2,8})?$/i);
-  return m ? raw : '';
+  const code = aliases[raw] || raw.split('-')[0];
+  return ['ar', 'en', 'pl', 'es'].includes(code) ? code : '';
 }
 
 function langDisplayName(code) {

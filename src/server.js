@@ -288,7 +288,7 @@ app.get('/api/search', async (req, res) => {
         title,
         year,
         mediaType: media.type,
-        serviceUrl: searchServiceUrl,
+        serviceUrl: process.env.SEARCH_SERVICE_URL || searchServiceUrl,
         timeoutMs: Math.min(searchTimeoutMs, Math.max(1000, remainingMs())),
         maxResults: 5
       });
@@ -315,7 +315,7 @@ app.get('/api/search', async (req, res) => {
         title,
         year: '',
         mediaType: media.type,
-        serviceUrl: searchServiceUrl,
+        serviceUrl: process.env.SEARCH_SERVICE_URL || searchServiceUrl,
         timeoutMs: Math.min(searchTimeoutMs, Math.max(1000, remainingMs())),
         maxResults: 5
       });
