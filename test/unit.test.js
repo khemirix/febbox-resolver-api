@@ -800,6 +800,7 @@ test('GET /api/search: 4get first result invalid share, second valid -> returns 
   globalThis.fetch = async (url, opts) => {
     const u = String(url);
     if (u.startsWith('http://127.0.0.1') || u.startsWith('http://localhost')) return realFetch(url, opts);
+    if (u.includes('.supabase.co') || u.includes('/rest/v1/')) return jsonResponse([]);
     if (u.includes('/api/v1/web')) {
       return jsonResponse({
         status: 'ok',
@@ -955,11 +956,10 @@ test('GET /api/search: ignores invalid domains/malformed URLs and uses valid feb
 });
 
 test('GET /api/search: empty share (no files) and share without video files are skipped', async () => {
-  delete process.env.SUPABASE_URL;
-  delete process.env.SUPABASE_SECRET_KEY;
-  delete process.env.SUPABASE_SERVICE_ROLE_KEY;
-  delete process.env.SUPABASE_KEY;
-  delete process.env.SUPABASE_ANON_KEY;
+  // Use an explicit fake Supabase configuration so CI environment secrets
+  // cannot change this test's expected 4get fallback path.
+  process.env.SUPABASE_URL = 'https://test.supabase.co';
+  process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-key';
   const calls = [];
 
   stubFebboxFileList(async (shareKey) => {
