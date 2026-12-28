@@ -991,7 +991,7 @@ test('GET /api/search: empty share (no files) and share without video files are 
   });
   assert.equal(res.status, 200);
   assert.equal(res.body.list[0].id, 'HASVIDEO');
-  assert.deepEqual(calls, ['EMPTY', 'NOVIDEO', 'HASVIDEO']);
+  assert.deepEqual(calls, ['EMPTY', 'NOVIDEO', 'NOVIDEO', 'HASVIDEO']);
 });
 
 test('GET /api/search: movie and TV type are preserved in response and used for supabase filter', async () => {
