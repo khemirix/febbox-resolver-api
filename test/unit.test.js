@@ -11,6 +11,7 @@ import {
 import { buildSearchQuery, extractShareKey, findShareKey, search4getCandidates } from '../src/search.js';
 import { clearValidationCache } from '../src/shareValidation.js';
 import { buildSupabaseAuthHeaders, formatSupabaseHttpError, isSupabaseSecretApiKey, readSupabaseErrorDetails, searchFebcloudLibraryFiles, searchSupabaseShares } from '../src/supabase.js';
+import { isAllowedFebboxSubtitleUrl } from '../src/FebboxSubtitles.js';
 import {
   isShareKey,
   normalizeTitle,
@@ -389,7 +390,7 @@ test('GET /api/search checks FEBCloud indexed files before legacy Supabase and 4
   };
   const result = await getJson('/api/search?type=movie&title=Real%20Steel&year=2011&tmdb_id=39254');
   assert.equal(result.status, 200);
-  assert.deepEqual(result.body.list[0], { id: 'INDEXKEY1', mid: 'INDEXKEY1', title: 'Real Steel', year: '2011', box_type: 1, fid: '778899', file_name: 'Real.Steel.2011.1080p.mkv', season_number: null, episode_number: null });
+  assert.deepEqual(result.body.list[0], { id: 'INDEXKEY1', mid: 'INDEXKEY1', title: 'Real Steel', year: '2011', box_type: 1, fid: '778899', file_name: 'Real.Steel.2011.1080p.mkv', file_size: 0, season_number: null, episode_number: null });
   assert.equal(tableCalls, 1);
   assert.equal(legacyCalls, 0);
   assert.equal(fourGetCalls, 0);
@@ -955,7 +956,10 @@ test('GET /api/search: ignores invalid domains/malformed URLs and uses valid feb
 
 test('GET /api/search: empty share (no files) and share without video files are skipped', async () => {
   delete process.env.SUPABASE_URL;
+  delete process.env.SUPABASE_SECRET_KEY;
   delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+  delete process.env.SUPABASE_KEY;
+  delete process.env.SUPABASE_ANON_KEY;
   const calls = [];
 
   stubFebboxFileList(async (shareKey) => {
