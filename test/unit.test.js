@@ -973,7 +973,7 @@ test('GET /api/search: empty share (no files) and share without video files are 
     ];
     if (shareKey === 'HASVIDEO') return [
       { fid: 1, is_dir: 1, file_name: 'Extras' },
-      { fid: 22, is_dir: 0, file_name: 'Episode.01.mkv' }
+      { fid: 22, is_dir: 0, file_name: 'Episode 01.mkv' }
     ];
     throw new Error('unexpected ' + shareKey);
   });
