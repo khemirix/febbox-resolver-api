@@ -133,7 +133,7 @@ app.get('/api/search', async (req, res) => {
 
   const year = normalizeYear(req.query.year);
   const tmdbId = req.query.tmdb_id == null || String(req.query.tmdb_id).trim() === '' ? '' : String(req.query.tmdb_id).trim();
-  if (tmdbId && (!/^\\d+$/.test(tmdbId) || BigInt(tmdbId) <= 0n)) return res.status(400).json({ error: "Invalid 'tmdb_id'" });
+  if (tmdbId && (!/^\d+$/.test(tmdbId) || BigInt(tmdbId) <= 0n)) return res.status(400).json({ error: "Invalid 'tmdb_id'" });
   const season = req.query.season == null ? null : Number(req.query.season);
   const episode = req.query.episode == null ? null : Number(req.query.episode);
   const startedAt = Date.now();
