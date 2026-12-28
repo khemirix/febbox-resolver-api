@@ -1290,8 +1290,8 @@ test('normalizeResult requires provider, language and allowed https URL', () => 
   assert.equal(ok.format, 'vtt');
   assert.ok(ok.url.startsWith('/api/subtitles/file?url='));
   assert.equal(normalizeResult({ provider: 'mysubs', lang: 'pl', directUrl: 'http://evil.example/x.srt' }), null);
-  assert.equal(normalizeResult({ provider: 'mysubs', lang: 'fr', directUrl: 'https://localhost/x.srt' }), null);
-  assert.equal(normalizeResult({ provider: '', lang: 'fr', directUrl: 'https://www.mysubs.org/s/1.vtt' }), null);
+  assert.equal(normalizeResult({ provider: 'mysubs', lang: 'pl', directUrl: 'https://localhost/x.srt' }), null);
+  assert.equal(normalizeResult({ provider: '', lang: 'pl', directUrl: 'https://www.mysubs.org/s/1.vtt' }), null);
 });
 
 test('languages derive only from valid results with counts', () => {
@@ -1520,6 +1520,9 @@ test('FebBox provider parses real SRT URLs and returns them before external prov
       const html = `<!doctype html><html><body><ul>
         <li data-sid="1684571" data-lang="ar" data-language="Arabic" data-url="https://images.febbox.com/subtilte/tt0133093.ar.srt">Arabic</li>
         <li data-sid="1684572" data-lang="en" data-language="English" data-url="https://images.febbox.com/subtilte/tt0133093.en.srt">English</li>
+        <li data-sid="1684573" data-lang="pl" data-language="Polish" data-url="https://images.febbox.com/subtilte/tt0133093.pl.srt">Polish</li>
+        <li data-sid="1684574" data-lang="es" data-language="Spanish" data-url="https://images.febbox.com/subtilte/tt0133093.es.srt">Spanish</li>
+        <li data-sid="1684575" data-lang="fr" data-language="French" data-url="https://images.febbox.com/subtilte/tt0133093.fr.srt">French</li>
       </ul></body></html>`;
       return { ok: true, status: 200, headers: { get: () => 'text/html' }, text: async () => html };
     }
@@ -1537,6 +1540,9 @@ test('FebBox provider parses real SRT URLs and returns them before external prov
     assert.ok(Array.isArray(data.results));
     assert.equal(data.results[0].provider, 'febbox');
     assert.ok(data.results.some(r => r.provider === 'febbox' && r.lang === 'ar'));
+    assert.ok(data.results.some(r => r.provider === 'febbox' && r.lang === 'pl'));
+    assert.ok(data.results.some(r => r.provider === 'febbox' && r.lang === 'es'));
+    assert.ok(!data.results.some(r => r.lang === 'fr'), 'unsupported languages are filtered');
     assert.ok(data.results.some(r => r.provider === 'mysubs'));
     const firstNonFeb = data.results.findIndex(r => r.provider !== 'febbox');
     const lastFeb = data.results.map((r,i)=>r.provider==='febbox'?i:-1).filter(i=>i>=0).pop();
