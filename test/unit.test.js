@@ -1471,10 +1471,10 @@ test('both working providers merge multilingual results with exact language coun
   };
   try {
     const data = await searchSubtitles({ imdbId: 'tt7200001', type: 'movie', provider: 'auto' });
-    assert.equal(data.results.length, 4);
+    assert.equal(data.results.length, 5);
     assert.equal(data.errors.length, 0);
     const langs = Object.fromEntries(data.languages.map((l) => [l.code, l.count]));
-    assert.deepEqual(langs, { en: 1, ar: 1, es: 2 });
+    assert.deepEqual(langs, { en: 1, ar: 1, es: 2, pl: 1 });
     assert.equal(data.languages.reduce((sum, l) => sum + l.count, 0), data.results.length);
     assert.deepEqual(new Set(data.results.map((r) => r.provider)), new Set(['mysubs', 'subtitles-website']));
   } finally {
