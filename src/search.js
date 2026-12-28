@@ -75,7 +75,7 @@ async function fetchSearchResults({ title, year, serviceUrl, timeoutMs }) {
 
   let response;
   try {
-    response = await fetch(endpoint, {
+    response = await globalThis.fetch(endpoint, {
       headers: { accept: 'application/json' },
       signal: AbortSignal.timeout(timeoutMs)
     });
