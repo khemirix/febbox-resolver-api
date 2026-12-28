@@ -10,7 +10,7 @@ import {
   DEFAULT_SEARCH_TIMEOUT_MS,
   search4getCandidates
 } from './search.js';
-import { searchSupabaseShares, isSupabaseConfigured } from './supabase.js';
+import { searchFebcloudLibraryFiles, searchSupabaseShares, isSupabaseConfigured } from './supabase.js';
 import { selectFirstValidShare, getCachedFileList } from './shareValidation.js';
 import {
   isShareKey,
@@ -132,6 +132,10 @@ app.get('/api/search', async (req, res) => {
   }
 
   const year = normalizeYear(req.query.year);
+  const tmdbId = req.query.tmdb_id == null || String(req.query.tmdb_id).trim() === '' ? '' : String(req.query.tmdb_id).trim();
+  if (tmdbId && (!/^\\d+$/.test(tmdbId) || BigInt(tmdbId) <= 0n)) return res.status(400).json({ error: "Invalid 'tmdb_id'" });
+  const season = req.query.season == null ? null : Number(req.query.season);
+  const episode = req.query.episode == null ? null : Number(req.query.episode);
   const startedAt = Date.now();
   const deadlineMs = startedAt + searchTimeoutMs;
 
@@ -143,6 +147,12 @@ app.get('/api/search', async (req, res) => {
   const diag = {
     requestId: req.requestId,
     source: 'none',
+    febcloudAttempted: false,
+    febcloudConfigured: isSupabaseConfigured(),
+    febcloudStatus: null,
+    febcloudErrorMessage: null,
+    febcloudCandidateCount: 0,
+    febcloudSelected: false,
     supabaseAttempted: false,
     supabaseConfigured: isSupabaseConfigured(),
     supabaseStatus: null,
@@ -169,7 +179,42 @@ app.get('/api/search', async (req, res) => {
   };
 
   try {
-    // 1) Supabase first (confident DB matches). Fail open to 4get on any error.
+    // 1) FEBCloud indexed files first (requires the caller's TMDB ID).
+    // No match or an index error falls through to the existing Supabase and 4get logic.
+    if (tmdbId && diag.febcloudConfigured) {
+      diag.febcloudAttempted = true;
+      try {
+        const indexed = await searchFebcloudLibraryFiles({ tmdbId, mediaType: media.type, season, episode });
+        const files = Array.isArray(indexed.files) ? indexed.files : [];
+        diag.febcloudCandidateCount = files.length;
+        if (files.length > 0 && isShareKey(files[0].share_key)) {
+          const file = files[0];
+          diag.source = 'febcloud_library_files';
+          diag.febcloudStatus = 200;
+          diag.febcloudSelected = true;
+          diag.resultCount = 1;
+          logSearchResult();
+          return res.json({ list: [{
+            id: file.share_key,
+            mid: file.share_key,
+            title: file.title || title,
+            year: file.year == null ? (year || '') : String(file.year),
+            box_type: media.boxType,
+            fid: String(file.file_id),
+            file_name: file.file_name || '',
+            season_number: file.season_number == null ? null : Number(file.season_number),
+            episode_number: file.episode_number == null ? null : Number(file.episode_number)
+          }] });
+        }
+        diag.febcloudStatus = 200;
+      } catch (err) {
+        diag.febcloudStatus = err && typeof err.status === 'number' ? err.status : null;
+        diag.febcloudErrorMessage = safeErrorMessage(err);
+        logEvent('warn', 'search_febcloud_error', { requestId: req.requestId, status: diag.febcloudStatus, message: diag.febcloudErrorMessage });
+      }
+    }
+
+    // 2) Existing Supabase lookup (movies + febbox_shares), unchanged.
     if (diag.supabaseConfigured) {
       diag.supabaseAttempted = true;
       try {
@@ -224,7 +269,7 @@ app.get('/api/search', async (req, res) => {
       }
     }
 
-    // 2) 4get fallback: inspect first 5 results, validate each, return first valid.
+    // 3) Existing 4get fallback: inspect first 5 results, validate each, return first valid.
     diag.fourgetAttempted = true;
     diag.fourgetFallbackUsed = true;
     if (remainingMs() < 1000) {
