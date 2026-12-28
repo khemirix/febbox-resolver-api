@@ -202,6 +202,7 @@ app.get('/api/search', async (req, res) => {
             box_type: media.boxType,
             fid: String(file.file_id),
             file_name: file.file_name || '',
+            file_size: file.file_size == null ? 0 : Number(file.file_size),
             season_number: file.season_number == null ? null : Number(file.season_number),
             episode_number: file.episode_number == null ? null : Number(file.episode_number)
           }] });
