@@ -9,6 +9,7 @@ const EMPTY_CACHE_TTL_MS = 60 * 1000;
 const cache = new Map();
 
 const PROVIDERS = ['febbox', 'mysubs', 'subtitles-website'];
+const SUPPORTED_SUBTITLE_LANGUAGES = new Set(['ar', 'en', 'pl', 'es']);
 
 let febboxProvider = createFebboxSubtitleProvider();
 let fetchImpl = (...args) => globalThis.fetch(...args);
@@ -52,16 +53,13 @@ function normalizeLangCode(input) {
   if (!raw) return '';
   // Common aliases / BCP-47-ish normalization.
   const map = {
-    pb: 'pt-br', 'pt-br': 'pt-br', br: 'pt-br',
-    'zh-cn': 'zh-cn', 'zh-hans': 'zh-cn', cn: 'zh-cn',
-    'zh-tw': 'zh-tw', 'zh-hant': 'zh-tw',
-    he: 'he', iw: 'he', nb: 'no', nn: 'no',
-    kr: 'ko', ua: 'uk', cz: 'cs', gr: 'el',
-    jp: 'ja', in: 'id'
+    ara: 'ar', arabic: 'ar',
+    eng: 'en', english: 'en',
+    pol: 'pl', polish: 'pl',
+    spa: 'es', spanish: 'es'
   };
-  if (map[raw]) return map[raw];
-  const m = raw.match(/^[a-z]{2,3}(?:-[a-z0-9]{2,8})?$/i);
-  return m ? raw : '';
+  const code = map[raw] || raw.split('-')[0];
+  return SUPPORTED_SUBTITLE_LANGUAGES.has(code) ? code : '';
 }
 
 function langDisplayName(code) {
