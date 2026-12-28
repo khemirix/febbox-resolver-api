@@ -46,6 +46,7 @@ afterEach(() => {
   delete process.env.SUPABASE_SERVICE_ROLE_KEY;
   delete process.env.SUPABASE_KEY;
   delete process.env.SUPABASE_ANON_KEY;
+  delete process.env.SEARCH_SERVICE_URL;
   // restore febboxAPI methods if a test stubbed them
   if (febboxAPI.__originalGetFileList) {
     febboxAPI.getFileList = febboxAPI.__originalGetFileList;
@@ -977,24 +978,17 @@ test('GET /api/search: empty share (no files) and share without video files are 
     throw new Error('unexpected ' + shareKey);
   });
 
-  globalThis.fetch = async (url, opts) => {
-    const u = String(url);
-    if (u.startsWith('http://127.0.0.1') || u.startsWith('http://localhost')) return realFetch(url, opts);
-    if (u.includes('.supabase.co') || u.includes('/rest/v1/')) return jsonResponse([]);
-    if (u.includes('/api/v1/web')) {
-      return jsonResponse({
-        status: 'ok',
-        web: [
-          { url: 'https://www.febbox.com/share/EMPTY' },
-          { url: 'https://www.febbox.com/share/NOVIDEO' },
-          { url: 'https://www.febbox.com/share/HASVIDEO' }
-        ]
-      });
-    }
-    return realFetch(url, opts);
-  };
-
-  const res = await getJson('/api/search?type=tv&title=Show&year=2021');
+  const res = await withFakeSearch({
+    status: 'ok',
+    web: [
+      { url: 'https://www.febbox.com/share/EMPTY' },
+      { url: 'https://www.febbox.com/share/NOVIDEO' },
+      { url: 'https://www.febbox.com/share/HASVIDEO' }
+    ]
+  }, async (serviceUrl) => {
+    process.env.SEARCH_SERVICE_URL = serviceUrl;
+    return await getJson('/api/search?type=tv&title=Show&year=2021');
+  });
   assert.equal(res.status, 200);
   assert.equal(res.body.list[0].id, 'HASVIDEO');
   assert.deepEqual(calls, ['EMPTY', 'NOVIDEO', 'HASVIDEO']);
