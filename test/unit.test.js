@@ -383,7 +383,7 @@ test('GET /api/search checks FEBCloud indexed files before legacy Supabase and 4
       return jsonResponse([{ tmdb_id: 39254, media_type: 'movie', title: 'Real Steel', year: 2011, share_key: 'INDEXKEY1', file_id: 778899, file_name: 'Real.Steel.2011.1080p.mkv' }]);
     }
     if (u.pathname === '/rest/v1/movies' || u.pathname === '/rest/v1/febbox_shares') { legacyCalls++; return jsonResponse([]); }
-    if (u.startsWith('http://127.0.0.1')) return realFetch(url, opts);
+    if (u.origin.startsWith('http://127.0.0.1')) return realFetch(url, opts);
     if (u.href.includes('/api/v1/web')) { fourGetCalls++; return jsonResponse({ status: 'ok', web: [] }); }
     return realFetch(url, opts);
   };
