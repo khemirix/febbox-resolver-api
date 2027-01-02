@@ -119,7 +119,7 @@ async function restGet(path) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs());
   try {
-    const resp = await fetch(endpoint, {
+    const resp = await globalThis.fetch(endpoint, {
       method: 'GET',
       headers: buildSupabaseAuthHeaders(key),
       signal: controller.signal

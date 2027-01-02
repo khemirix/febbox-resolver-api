@@ -38,7 +38,9 @@ Server/search environment variables:
 | `PORT` | `3000` |
 | `SEARCH_SERVICE_URL` | `https://febbox-search-searxng.onrender.com` |
 | `SEARCH_TIMEOUT_MS` | `18000` (clamped to 1000-60000) |
-| `FEBBOX_SESSION_COOKIE` | FebBox session cookie value. Raw token or complete `ui=...` cookie string. **Required** for `/api/febbox/files` and `/api/febbox/links`. Never commit the actual value. |
+| `SUPABASE_URL` + `SUPABASE_SECRET_KEY` / `SUPABASE_SERVICE_ROLE_KEY` | Used to read the shared `public.febbox_auth_settings` row (same Supabase project as the existing library tables). |
+| `FEBBOX_COOKIE_FILE` | Optional local-only fallback file path; default `.secrets/febbox-cookie.txt`. |
+| `FEBBOX_SESSION_COOKIE` | Legacy fallback only. Prefer the shared Supabase row. Never commit the actual value. |
 
 Supabase (optional, primary search source; 4get remains fallback):
 
@@ -52,8 +54,15 @@ Supabase (optional, primary search source; 4get remains fallback):
 
 Key selection priority: `SUPABASE_SECRET_KEY` > `SUPABASE_SERVICE_ROLE_KEY` > `SUPABASE_KEY` > `SUPABASE_ANON_KEY`.
 
-The FebBox session cookie is provided via the `FEBBOX_SESSION_COOKIE` environment
-variable (see Configuration above). It is never logged or returned by the API.
+The FebBox session cookie is read from the shared Supabase row
+`public.febbox_auth_settings` first, then from the optional local-only cookie
+file, and finally from the legacy `FEBBOX_SESSION_COOKIE` environment fallback.
+The resolver checks for updates every 15 seconds; changing the database row does
+not require a service redeploy. The cookie is never logged or returned by the API.
+
+Apply migration `202701020001_centralized_febbox_auth.sql` from the
+`febcloud-library-worker` repository once, then set the shared row in the
+Supabase SQL Editor. See that repository's README for the exact SQL.
 
 ## Run
 
