@@ -12,6 +12,7 @@ import { buildSearchQuery, extractShareKey, findShareKey, search4getCandidates }
 import { clearValidationCache } from '../src/shareValidation.js';
 import { buildSupabaseAuthHeaders, formatSupabaseHttpError, isSupabaseSecretApiKey, readSupabaseErrorDetails, searchFebcloudLibraryFiles, searchSupabaseShares } from '../src/supabase.js';
 import { isAllowedFebboxSubtitleUrl } from '../src/FebboxSubtitles.js';
+import { clearFebboxCookieCache } from '../src/febbox-auth.js';
 import {
   isShareKey,
   normalizeTitle,
@@ -53,6 +54,8 @@ afterEach(() => {
     delete febboxAPI.__originalGetFileList;
   }
   delete process.env.FEBBOX_SESSION_COOKIE;
+  delete process.env.FEBBOX_COOKIE_FILE;
+  clearFebboxCookieCache();
 });
 
 async function getJson(path) {
