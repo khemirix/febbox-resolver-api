@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import FebboxAPI, { FEBBOX_AUTH_CONFIGURED } from './FebBoxApi.js';
+import { getFebboxSessionCookie } from './febbox-auth.js';
 import { searchSubtitles, findArabicSubtitle, fetchSubtitleFile, configureSubtitleService } from './SubtitlesAPI.js';
 import {
   DEFAULT_SEARCH_SERVICE_URL,
@@ -23,8 +24,6 @@ import {
 
 const app = express();
 const febboxAPI = new FebboxAPI();
-// Reuse the existing FebBox auth mechanism (already initialized inside FebBoxApi).
-configureSubtitleService({ febboxCookie: febboxAPI.headers && febboxAPI.headers.cookie });
 
 const port = Number(process.env.PORT) || 3000;
 const searchServiceUrl = process.env.SEARCH_SERVICE_URL || DEFAULT_SEARCH_SERVICE_URL;
@@ -113,11 +112,12 @@ app.get('/', (req, res) => {
   res.send('FebBox resolver API is working!');
 });
 
-app.get('/api/health', (req, res) => {
-  res.json({
-    ok: true,
-    febboxAuthConfigured: FEBBOX_AUTH_CONFIGURED()
-  });
+app.get('/api/health', async (req, res) => {
+  try {
+    res.json({ ok: true, febboxAuthConfigured: await FEBBOX_AUTH_CONFIGURED() });
+  } catch {
+    res.json({ ok: true, febboxAuthConfigured: false });
+  }
 });
 
 app.get('/api/search', async (req, res) => {
@@ -413,7 +413,7 @@ app.get('/api/febbox/links', async (req, res) => {
   }
 
   // Safe diagnostics only; never read or expose the cookie value in the response.
-  const cookieHeader = febboxAPI.headers.cookie;
+  const cookieHeader = await getFebboxSessionCookie();
   const cookiePresent = Boolean(cookieHeader);
   const cookieStartsWithUi = Boolean(cookieHeader && String(cookieHeader).startsWith('ui='));
 
@@ -457,6 +457,7 @@ app.get('/api/subtitles/search', async (req, res) => {
     : 'auto';
   const startedAt = Date.now();
   try {
+    configureSubtitleService({ febboxCookie: await getFebboxSessionCookie() });
     const data = await searchSubtitles({
       imdbId: imdb,
       type,
@@ -499,6 +500,7 @@ app.get('/api/subtitles/search', async (req, res) => {
 
 app.get('/api/subtitles/file', async (req, res) => {
   try {
+    configureSubtitleService({ febboxCookie: await getFebboxSessionCookie() });
     const provider = String(req.query.provider || '').trim().toLowerCase();
     // FebBox: server-mediated by fid+sid only. Never accept arbitrary FebBox URLs or cookies.
     if (provider === 'febbox') {
